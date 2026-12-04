@@ -14,6 +14,9 @@ class SystemConfig(BaseModel):
     HNSW_M: int = int(os.getenv("HNSW_M", "32"))
     HNSW_EF_CONSTRUCTION: int = int(os.getenv("HNSW_EF_CONSTRUCTION", "80"))
     HNSW_EF_SEARCH: int = int(os.getenv("HNSW_EF_SEARCH", "64"))
+    # OpenMP threads FAISS uses per search. Shards serve queries concurrently, so 1 is fastest: with more, idle OpenMP
+    # workers busy-wait after each search and starve the Python work that follows (hybrid p50 60 ms → 12 ms). 0 = FAISS default.
+    FAISS_THREADS: int = int(os.getenv("FAISS_THREADS", "1"))
 
     # Document Chunking Configuration
     DEFAULT_CHUNK_SIZE: int = int(os.getenv("DEFAULT_CHUNK_SIZE", "500"))

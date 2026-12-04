@@ -53,6 +53,8 @@ class FAISSVectorStore:
         self.index_type = (index_type or config.INDEX_TYPE).lower()
         if self.index_type not in INDEX_TYPES:
             raise ValueError(f"Unknown index type {self.index_type!r}; use one of {INDEX_TYPES}")
+        if config.FAISS_THREADS > 0:
+            faiss.omp_set_num_threads(config.FAISS_THREADS)  # process-wide; see FAISS_THREADS in config
         self._lock = threading.RLock()
         self.index = self._new_index()
         # HNSW only: ids removed from the bookkeeping but still in the graph
