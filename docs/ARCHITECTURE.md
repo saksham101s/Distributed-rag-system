@@ -122,7 +122,7 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `POST /api/v1/cluster/nodes` | `{shard_id, address: "host:port"}` | `{shard_id, address, healthy}`; registers the shard (persisted), runs a heartbeat so it joins the ring if reachable; repair then moves its share. 409 if the id exists, 422 bad address |
 | `DELETE /api/v1/cluster/nodes/{shard_id}` | none | `{shard_id, removed, repair}`: drains (out of the ring → repair copies its docs to their new targets and trims them) then unregisters (persisted). 409 if docs are still on it after the repair (it stays out of the ring; retry); 404 unknown |
 | `POST /api/v1/documents/ingest/batch` | `{documents: [IngestRequest] (≤100)}` | per-doc results; ingests run 4 at a time |
-| `GET /healthz` | none (no auth) | `{status, coordinator_id, healthy_shards, total_shards}`; 503 when no shard is healthy |
+| `GET /healthz` | none (no auth) | `{status: ok\|warming_up\|no_healthy_shards, coordinator_id, healthy_shards, total_shards}`; 503 unless models are loaded (`WARM_MODELS`, background load at startup) and a shard is healthy |
 | `POST /api/v1/auth/stream-token`, `GET /api/v1/auth/whoami` | none | `{token, expires_in}` / `{role}` |
 | `GET /api/v1/cluster/events` | `?token=` when auth is on | SSE: on connect one `cluster_status` + replay of `history` (with ids); then live `cluster_status` (each heartbeat, only while someone is subscribed), `node_down`/`node_up {shard_id, address}`, `repair_completed {summary}` (only when it changed something or errored), `document_ingested {doc_id, doc_version, chunks, target_shards, failed_shards}`, `document_deleted`, `fault_injected`, `node_added`/`node_removed {shard_id, address}`, `leader_changed {coordinator_id, leader}`. Every payload has `timestamp`. `: keepalive` after 15s idle. |
 | `GET /api/v1/chaos` | none | `{enabled, shards{id: {mode, latency_ms}}}` |
@@ -264,7 +264,7 @@ Env vars (`shared/config.py`):
 `COORDINATOR_ID` (auto), `LEADER_LEASE_SECONDS` (10), `STATE_SYNC_SECONDS` (5), `CORS_ORIGINS` (empty = same-origin only; `*` = any),
 `MAX_REQUEST_MB` (2), `RATE_LIMIT_PER_MINUTE` (0 = off), `FAISS_THREADS` (1), `EMBED_CACHE_SIZE` (50000), `WAL_ENABLED` (true),
 `WAL_FSYNC` (true), `WAL_MAX_MB` (64), `SNAPSHOT_MAX_AGE_SECONDS` (= tombstone TTL), `CATALOG_CACHE_SECONDS` (10),
-`API_KEYS` (`key:role,...`; roles reader|writer|admin), `STREAM_TOKEN_SECONDS` (3600), `CHAOS_CONTROL_PORT_OFFSET` (1000), `COORDINATOR_PORT` (8000), `BASELINE_PORT` (8001), `TRACING_EXPORTER` (none|console|otlp) + standard `OTEL_EXPORTER_OTLP_*`. All are consumed.
+`API_KEYS` (`key:role,...`; roles reader|writer|admin), `STREAM_TOKEN_SECONDS` (3600), `CHAOS_CONTROL_PORT_OFFSET` (1000), `COORDINATOR_PORT` (8000), `BASELINE_PORT` (8001), `WARM_MODELS` (true), `TRACING_EXPORTER` (none|console|otlp) + standard `OTEL_EXPORTER_OTLP_*`. All are consumed.
 
 Auth (`require_api_key` middleware): keys come from `API_KEYS` (`key:role`) plus `API_KEY` (admin); none = open. Presented as
 `Authorization: Bearer <key>` or `X-API-Key` (no query-string keys). Required role: admin for POST/DELETE on `/chaos` and

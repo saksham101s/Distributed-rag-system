@@ -108,6 +108,8 @@ class SystemConfig(BaseModel):
     CHAOS_ENABLED: bool = os.getenv("CHAOS_ENABLED", "false").lower() in ("1", "true", "yes")
     # With chaos on, each shard also listens on port + this offset for SetFault, so "down" can close its real
     # listener (clients get connection refused, like a crash) and still be recovered. 0 = simulate "down" per RPC.
+    # Coordinator: load the embedding model (and re-ranker) at startup instead of on the first request
+    WARM_MODELS: bool = os.getenv("WARM_MODELS", "true").lower() == "true"
     CHAOS_CONTROL_PORT_OFFSET: int = int(os.getenv("CHAOS_CONTROL_PORT_OFFSET", "1000"))
 
     # Optional shared API key. When set, every /api/v1 route needs `Authorization: Bearer <key>` or `X-API-Key: <key>`

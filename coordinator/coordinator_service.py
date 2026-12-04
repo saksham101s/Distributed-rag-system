@@ -850,6 +850,24 @@ async def _repair_loop():
             logger.error(f"Repair loop error: {e}")
 
 
+# None = no warm-up started (tests), False = loading, True = models loaded
+_models_ready: Dict[str, Optional[bool]] = {"ready": None}
+
+
+async def _warm_models():
+    """Loads the embedding model (and the re-ranker when enabled) in the background, so the first request doesn't
+    pay for the import + load (tens of seconds on a small CPU). `/healthz` reports not-ready until it's done."""
+    _models_ready["ready"] = False
+    try:
+        await asyncio.to_thread(embeddings_engine.embed_text, "warm-up")
+        if reranker.enabled:
+            await asyncio.to_thread(lambda: reranker.model)
+        logger.info("Models loaded")
+    except Exception as e:
+        logger.error(f"Model warm-up failed ({e}); they'll load on first use")
+    _models_ready["ready"] = True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Registers the shard topology (SHARD_NODES + persisted runtime changes), loads tombstones, and runs the
@@ -858,6 +876,8 @@ async def lifespan(app: FastAPI):
         host, port = parse_address(address)
         await coordinator.register_node(shard_id, host, port)
     tasks = [asyncio.create_task(_heartbeat_loop()), asyncio.create_task(_repair_loop())]
+    if config.WARM_MODELS:
+        tasks.append(asyncio.create_task(_warm_models()))
     yield
     for t in tasks:
         t.cancel()
@@ -1405,12 +1425,14 @@ async def query_stream(req: DistributedQueryRequest):
 
 @app.get("/healthz")
 async def healthz():
-    """Readiness for load balancers and container healthchecks (no auth): 200 once at least one shard is in the
-    ring, else 503."""
+    """Readiness for load balancers and container healthchecks (no auth): 200 once the models are loaded and at
+    least one shard is in the ring, else 503."""
     healthy = sum(1 for n in coordinator.nodes.values() if n["healthy"])
-    body = {"status": "ok" if healthy else "no_healthy_shards", "coordinator_id": coordinator.coordinator_id,
+    warming = _models_ready["ready"] is False
+    status = "warming_up" if warming else ("ok" if healthy else "no_healthy_shards")
+    body = {"status": status, "coordinator_id": coordinator.coordinator_id,
             "healthy_shards": healthy, "total_shards": len(coordinator.nodes)}
-    return JSONResponse(status_code=200 if healthy else 503, content=body)
+    return JSONResponse(status_code=200 if status == "ok" else 503, content=body)
 
 
 @app.get("/api/v1/auth/whoami")

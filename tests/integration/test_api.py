@@ -323,3 +323,12 @@ async def test_healthz_is_open_and_reports_readiness(api, monkeypatch):
     for info in coord.nodes.values():
         info["healthy"] = False
     assert (await client.get("/healthz")).status_code == 503
+
+
+async def test_healthz_is_not_ready_while_models_load(api, monkeypatch):
+    client, _, _ = api
+    monkeypatch.setitem(svc._models_ready, "ready", False)
+    r = await client.get("/healthz")
+    assert r.status_code == 503 and r.json()["status"] == "warming_up"
+    monkeypatch.setitem(svc._models_ready, "ready", True)
+    assert (await client.get("/healthz")).status_code == 200

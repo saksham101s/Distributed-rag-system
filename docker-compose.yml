@@ -29,8 +29,9 @@ x-coordinator: &coordinator
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)"]
     interval: 5s
     timeout: 3s
-    retries: 24
-    start_period: 20s
+    retries: 48
+    # healthy = embedding model loaded and a shard in the ring (cold model load can take a minute on a small CI runner)
+    start_period: 60s
   depends_on:
     - shard_0
     - shard_1

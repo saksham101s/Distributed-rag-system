@@ -24,8 +24,10 @@ deliberate limits of a demo-scale system, each with the reason it's not done:
     (etcd/Consul) would remove it.
 59. **WAL fsync on every write**: adds a disk flush (~ms on an SSD) per ingest on each replica. `WAL_FSYNC=false` trades the
     last moments of acked writes for latency (replicas + repair still cover a single-shard crash).
-60. **Not yet run in CI**: the compose stack smoke test (`scripts/compose_smoke.py`, issue 57) and the Playwright job are written
-    and the e2e tests pass locally, but Docker isn't installed on the dev machine, so the compose job's first real run is the next push.
+60. **Compose CI job only verified in CI**: Docker isn't installed on the dev machine. Its first run (2026-12-04, `49f01f7`) failed in the
+    smoke step; job logs need a GitHub login, so the cause was inferred: the lazily loaded embedding model made the first ingest/query
+    exceed the script's 30 s timeout on the runner. Fixed by warming models at startup (readiness waits for it) and per-check retries
+    with named failures. The HA logic was re-verified locally with 2 coordinators on a fake Redis. Confirm on the next push.
 34b. **No end-user accounts**: API keys with roles, not users/OAuth. The UI keeps its key in localStorage.
 
 ## Resolved (2026-12-04, known-gaps pass)
