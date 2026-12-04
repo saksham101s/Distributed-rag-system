@@ -9,10 +9,17 @@ class SystemConfig(BaseModel):
     # Embedding Configuration
     EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
     EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "384"))
+    # Shard index: "flat" (exact) or "hnsw" (approximate graph index; deletes are soft until compaction)
+    INDEX_TYPE: str = os.getenv("INDEX_TYPE", "flat")
+    HNSW_M: int = int(os.getenv("HNSW_M", "32"))
+    HNSW_EF_CONSTRUCTION: int = int(os.getenv("HNSW_EF_CONSTRUCTION", "80"))
+    HNSW_EF_SEARCH: int = int(os.getenv("HNSW_EF_SEARCH", "64"))
 
     # Document Chunking Configuration
     DEFAULT_CHUNK_SIZE: int = int(os.getenv("DEFAULT_CHUNK_SIZE", "500"))
     DEFAULT_CHUNK_OVERLAP: int = int(os.getenv("DEFAULT_CHUNK_OVERLAP", "50"))
+    # "sentence" (pack whole sentences) or "fixed" (character windows)
+    CHUNK_STRATEGY: str = os.getenv("CHUNK_STRATEGY", "sentence")
 
     # Vector Search Configuration
     DEFAULT_TOP_K: int = int(os.getenv("DEFAULT_TOP_K", "5"))

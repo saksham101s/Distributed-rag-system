@@ -7,11 +7,16 @@ from typing import List, Dict, Any, Optional, Set, Tuple
 import numpy as np
 from pydantic import BaseModel
 from shared.bm25 import BM25Index
+from shared.config import config
 from shared.document_processor import DocumentChunk
 
 logger = logging.getLogger("FAISSVectorStore")
 
 SNAPSHOT_FORMAT = 1
+INDEX_TYPES = ("flat", "hnsw")
+# HNSW can't remove vectors: deleted ids are skipped at search time, and the index is rebuilt from the live
+# vectors once they pass this share (and before every snapshot)
+HNSW_COMPACT_RATIO = 0.2
 
 
 class SearchResult(BaseModel):
@@ -42,15 +47,16 @@ class DocumentInfo(BaseModel):
 class FAISSVectorStore:
     """In-memory FAISS index wrapper with custom ID mapping, per-document versions and metadata storage."""
 
-    def __init__(self, dim: int = 384, shard_id: str = "shard_standalone"):
+    def __init__(self, dim: int = 384, shard_id: str = "shard_standalone", index_type: Optional[str] = None):
         self.dim = dim
         self.shard_id = shard_id
+        self.index_type = (index_type or config.INDEX_TYPE).lower()
+        if self.index_type not in INDEX_TYPES:
+            raise ValueError(f"Unknown index type {self.index_type!r}; use one of {INDEX_TYPES}")
         self._lock = threading.RLock()
-
-        # Base inner product index (exact inner product = cosine similarity for normalized vectors)
-        base_index = faiss.IndexFlatIP(self.dim)
-        # Wrap with IndexIDMap2 to allow explicit integer ID assignment and reconstruction by ID
-        self.index = faiss.IndexIDMap2(base_index)
+        self.index = self._new_index()
+        # HNSW only: ids removed from the bookkeeping but still in the graph
+        self._deleted: Set[int] = set()
 
         # Internal mapping: int_id -> DocumentChunk
         self.id_to_chunk: Dict[int, DocumentChunk] = {}
@@ -65,6 +71,28 @@ class FAISSVectorStore:
         # Bumped on every change; a snapshot records the value it saved so unchanged stores aren't rewritten
         self.mutations: int = 0
         self.saved_mutations: int = 0
+
+    def _new_index(self) -> faiss.Index:
+        """Inner product on normalized vectors = cosine. IndexIDMap2 gives explicit ids and reconstruction by id."""
+        if self.index_type == "hnsw":
+            base = faiss.IndexHNSWFlat(self.dim, config.HNSW_M, faiss.METRIC_INNER_PRODUCT)
+            base.hnsw.efConstruction = config.HNSW_EF_CONSTRUCTION
+            base.hnsw.efSearch = config.HNSW_EF_SEARCH
+        else:
+            base = faiss.IndexFlatIP(self.dim)
+        return faiss.IndexIDMap2(base)
+
+    def compact(self) -> int:
+        """Rebuilds the index from live vectors only (drops soft-deleted HNSW entries). Returns the live count."""
+        with self._lock:
+            live = sorted(self.id_to_chunk)
+            vecs = (np.vstack([self.index.reconstruct(int(i)) for i in live]).astype(np.float32)
+                    if live else np.empty((0, self.dim), dtype=np.float32))
+            self.index = self._new_index()
+            if live:
+                self.index.add_with_ids(vecs, np.array(live, dtype=np.int64))
+            self._deleted.clear()
+            return len(live)
 
     def _check_vectors(self, embeddings: np.ndarray) -> np.ndarray:
         vecs = np.asarray(embeddings, dtype=np.float32)
@@ -143,7 +171,8 @@ class FAISSVectorStore:
             if self.index.ntotal == 0 or top_k <= 0:
                 return []
 
-            k = min(top_k, self.index.ntotal)
+            # Over-fetch past soft-deleted HNSW entries (they're filtered out below)
+            k = min(top_k + len(self._deleted), self.index.ntotal)
             scores, ids = self.index.search(query_vector[:1], k)
 
             results = []
@@ -162,6 +191,8 @@ class FAISSVectorStore:
                     shard_id=self.shard_id,
                     doc_version=info.version if info else 0,
                 ))
+                if len(results) == top_k:
+                    break
             return results
 
     def keyword_search(self, query_text: str, query_vector: np.ndarray, top_k: int = 5) -> List[SearchResult]:
@@ -192,7 +223,10 @@ class FAISSVectorStore:
     def _remove_ids(self, int_ids: List[int]):
         if not int_ids:
             return
-        self.index.remove_ids(faiss.IDSelectorBatch(np.array(int_ids, dtype=np.int64)))
+        if self.index_type == "hnsw":
+            self._deleted.update(i for i in int_ids if i in self.id_to_chunk)
+        else:
+            self.index.remove_ids(faiss.IDSelectorBatch(np.array(int_ids, dtype=np.int64)))
         for int_id in int_ids:
             self.bm25.remove(int_id)
             chunk = self.id_to_chunk.pop(int_id, None)
@@ -217,6 +251,8 @@ class FAISSVectorStore:
             self.mutations += 1
             if target_ids:
                 logger.info(f"[{self.shard_id}] Removed {len(target_ids)} vectors for doc_id {doc_id}")
+            if self._deleted and len(self._deleted) > HNSW_COMPACT_RATIO * max(1, self.index.ntotal):
+                self.compact()
             return len(target_ids)
 
     def list_documents(self) -> List[DocumentInfo]:
@@ -235,14 +271,15 @@ class FAISSVectorStore:
             return info.model_copy(), [self.id_to_chunk[i] for i in int_ids], vecs
 
     def count(self) -> int:
-        """Returns total vector count in index."""
+        """Returns the number of live vectors."""
         with self._lock:
-            return self.index.ntotal
+            return self.index.ntotal - len(self._deleted)
 
     def clear(self):
         """Clears all vectors and metadata."""
         with self._lock:
-            self.index.reset()
+            self.index = self._new_index()
+            self._deleted.clear()
             self.id_to_chunk.clear()
             self.chunk_id_to_int.clear()
             self.doc_to_ids.clear()
@@ -263,9 +300,12 @@ class FAISSVectorStore:
         so a crash mid-write leaves the previous snapshot intact.
         """
         with self._lock:
+            if self._deleted:
+                self.compact()
             index_bytes = faiss.serialize_index(self.index)
             meta = {
                 "format": SNAPSHOT_FORMAT,
+                "index_type": self.index_type,
                 "shard_id": self.shard_id,
                 "dim": self.dim,
                 "next_id": self._next_id,
@@ -304,6 +344,7 @@ class FAISSVectorStore:
 
         with self._lock:
             self.index = index
+            self._deleted.clear()
             self.id_to_chunk = chunks
             self.chunk_id_to_int = {c.chunk_id: i for i, c in chunks.items()}
             self.doc_to_ids = {}
@@ -314,6 +355,9 @@ class FAISSVectorStore:
             for i, c in chunks.items():
                 self.bm25.add(i, c.text)
             self._next_id = max(meta["next_id"], max(chunks, default=0) + 1)
+            if meta.get("index_type", "flat") != self.index_type:
+                logger.info(f"[{self.shard_id}] Snapshot index is {meta.get('index_type', 'flat')}; rebuilding as {self.index_type}")
+                self.compact()
             self.saved_mutations = self.mutations
         logger.info(f"[{self.shard_id}] Snapshot loaded from {path}: {len(self.docs)} docs, {index.ntotal} vectors")
         return len(self.docs)

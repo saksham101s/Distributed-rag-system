@@ -36,6 +36,7 @@ from evaluation.metrics import Run, evaluate  # noqa: E402
 from proto_gen import vector_service_pb2_grpc  # noqa: E402
 from shard_node.shard_service import VectorStoreServicer  # noqa: E402
 from shared.config import config  # noqa: E402
+from shared.document_processor import DocumentProcessor  # noqa: E402
 from shared.embeddings import embeddings_engine  # noqa: E402
 from shared.reranker import Reranker  # noqa: E402
 
@@ -184,11 +185,14 @@ async def run_eval(
     candidates: int = 50,
     limit_queries: Optional[int] = None,
     embedding_cache: bool = False,
+    chunking: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Builds a cluster, ingests the corpus, evaluates the queries; returns a JSON-serializable report."""
     queries = dict(list(dataset.queries.items())[:limit_queries]) if limit_queries else dataset.queries
     with EmbeddingCache(embedding_cache):
         async with EvalCluster(shards) as coord:
+            coord.doc_processor = DocumentProcessor(config.DEFAULT_CHUNK_SIZE, config.DEFAULT_CHUNK_OVERLAP, strategy=chunking)
+            chunking = coord.doc_processor.strategy
             t0 = time.perf_counter()
             chunks = await ingest_corpus(coord, dataset.corpus, replication_factor)
             ingest_s = time.perf_counter() - t0
@@ -197,6 +201,8 @@ async def run_eval(
     report: Dict[str, Any] = {
         "dataset": dataset.name,
         "mode": mode,
+        "chunking": chunking,
+        "index_type": config.INDEX_TYPE,
         "documents": len(dataset.corpus),
         "chunks": chunks,
         "shards": shards,
@@ -223,7 +229,7 @@ def format_report(report: Dict[str, Any]) -> str:
     m = report["metrics"]
     cols = [k for k in m if k != "queries"]
     lines = [
-        f"### {report['dataset']} · mode={report['mode']}",
+        f"### {report['dataset']} · mode={report['mode']} · chunking={report['chunking']} · index={report['index_type']}",
         f"{report['documents']} docs → {report['chunks']} chunks on {report['shards']} shards (rf={report['replication_factor']}), "
         f"{m['queries']} queries, {report['candidates']} chunk candidates per query",
         "",
@@ -242,6 +248,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", default="mini", help="mini | scifact | nfcorpus | ... | path to a BEIR folder")
     parser.add_argument("--mode", default="vector", choices=MODES)
+    parser.add_argument("--chunking", default=None, choices=("sentence", "fixed"), help="default: CHUNK_STRATEGY")
+    parser.add_argument("--index", default=None, choices=("flat", "hnsw"), help="shard index type (default: INDEX_TYPE)")
     parser.add_argument("--shards", type=int, default=3)
     parser.add_argument("--replication-factor", type=int, default=2)
     parser.add_argument("--candidates", type=int, default=50, help="chunks retrieved per query before collapsing to docs")
@@ -255,13 +263,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     logger.setLevel(logging.INFO)
     logging.getLogger("EvalDatasets").setLevel(logging.INFO)
 
+    if args.index:
+        config.INDEX_TYPE = args.index
     dataset = load_dataset(args.dataset)
     logger.info("Loaded %s: %d docs, %d queries", dataset.name, len(dataset.corpus), len(dataset.queries))
-    report = asyncio.run(run_eval(dataset, args.mode, args.shards, args.replication_factor, args.candidates, args.limit_queries, embedding_cache=not args.no_embedding_cache))
+    report = asyncio.run(run_eval(dataset, args.mode, args.shards, args.replication_factor, args.candidates, args.limit_queries, embedding_cache=not args.no_embedding_cache,
+                                 chunking=args.chunking))
     print(format_report(report))
     if not args.no_save:
         RESULTS_DIR.mkdir(exist_ok=True)
-        out = RESULTS_DIR / f"{dataset.name}-{args.mode}.json"
+        out = RESULTS_DIR / f"{dataset.name}-{args.mode}-{report['chunking']}-{report['index_type']}.json"
         out.write_text(json.dumps(report, indent=2))
         logger.info("Saved %s", out)
 
