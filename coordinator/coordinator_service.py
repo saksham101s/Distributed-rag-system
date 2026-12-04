@@ -857,36 +857,125 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+ROLE_RANK = {"reader": 1, "writer": 2, "admin": 3}
+
+
+def _key_roles() -> Dict[str, str]:
+    """Configured API keys → role. API_KEY is an admin key; API_KEYS adds "key:role" entries."""
+    roles: Dict[str, str] = {}
+    for entry in filter(None, (e.strip() for e in config.API_KEYS.split(","))):
+        key, _, role = entry.rpartition(":")
+        if key and role in ROLE_RANK:
+            roles[key] = role
+        else:
+            logger.error(f"Ignoring malformed API_KEYS entry (expected key:reader|writer|admin)")
+    if config.API_KEY:
+        roles[config.API_KEY] = "admin"
+    return roles
+
+
+def _required_role(method: str, path: str) -> str:
+    """Least role a request needs: cluster changes and chaos = admin, document writes = writer, the rest = reader."""
+    if method in ("POST", "DELETE", "PUT", "PATCH"):
+        if path.startswith("/api/v1/chaos") or path.startswith("/api/v1/cluster/"):
+            return "admin"
+        if path.startswith("/api/v1/documents"):
+            return "writer"
+    return "reader"
+
+
+def _token_secret(roles: Dict[str, str]) -> bytes:
+    """Signing key for stream tokens, derived from the configured keys (so every coordinator agrees, and rotating
+    the keys invalidates outstanding tokens)."""
+    return hashlib.sha256(("rag-stream-token\x00" + "\x00".join(sorted(roles))).encode()).digest()
+
+
+def issue_stream_token(role: str, roles: Dict[str, str], now: Optional[float] = None) -> Tuple[str, int]:
+    """A short-lived token for GET /cluster/events: `<expiry>.<role>.<hmac>`."""
+    expires = int((now or time.time()) + config.STREAM_TOKEN_SECONDS)
+    payload = f"{expires}.{role}"
+    sig = hmac.new(_token_secret(roles), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}", expires
+
+
+def verify_stream_token(token: str, roles: Dict[str, str], now: Optional[float] = None) -> Optional[str]:
+    """The token's role if its signature is valid and it hasn't expired, else None."""
+    try:
+        expires, role, sig = token.split(".")
+        expected = hmac.new(_token_secret(roles), f"{expires}.{role}".encode(), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, expected) and int(expires) > (now or time.time()) and role in ROLE_RANK:
+            return role
+    except ValueError:
+        pass
+    return None
+
+
 def _presented_key(request: Request) -> str:
-    """The API key a request carries, from Authorization: Bearer, X-API-Key, or (event stream only) ?api_key=."""
+    """The API key a request carries, from Authorization: Bearer or X-API-Key."""
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    if request.headers.get("x-api-key"):
-        return request.headers["x-api-key"]
-    if request.url.path == "/api/v1/cluster/events":
-        return request.query_params.get("api_key", "")
-    return ""
+    return request.headers.get("x-api-key", "")
+
+
+def _role_for(request: Request, roles: Dict[str, str]) -> Optional[str]:
+    key = _presented_key(request)
+    for known, role in roles.items():
+        if key and hmac.compare_digest(key.encode(), known.encode()):
+            return role
+    if request.url.path == "/api/v1/cluster/events" and request.query_params.get("token"):
+        return verify_stream_token(request.query_params["token"], roles)
+    return None
 
 
 @app.middleware("http")
 async def require_api_key(request: Request, call_next):
-    """Rejects /api/ requests without the configured API_KEY. /health, /metrics and the UI stay open."""
-    if config.API_KEY and request.url.path.startswith("/api/") and request.method != "OPTIONS":
-        if not hmac.compare_digest(_presented_key(request).encode(), config.API_KEY.encode()):
+    """With API keys configured, /api/ requests need a key (or, for the event stream, a stream token) whose role is
+    high enough: 401 without a valid one, 403 if the role is too low. /metrics and the UI stay open."""
+    roles = _key_roles()
+    if roles and request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        role = _role_for(request, roles)
+        if role is None:
             return JSONResponse(status_code=401, content={"detail": "Missing or invalid API key."}, headers={"WWW-Authenticate": "Bearer"})
+        needed = _required_role(request.method, request.url.path)
+        if ROLE_RANK[role] < ROLE_RANK[needed]:
+            return JSONResponse(status_code=403, content={"detail": f"This API key's role ({role}) can't do that; it needs {needed}."})
+        request.state.role = role
     return await call_next(request)
 
 
 class RateLimiter:
-    """Per-client token bucket: `per_minute` requests, refilled continuously. In memory (one coordinator)."""
+    """`per_minute` requests per client.
 
-    def __init__(self, per_minute: int):
+    With a Redis client (`redis_getter()`), a fixed one-minute window counted with INCR, shared by every coordinator.
+    Otherwise (or if Redis fails) a per-process token bucket refilled continuously.
+    """
+
+    def __init__(self, per_minute: int, redis_getter: Optional[Callable[[], Any]] = None):
         self.per_minute = per_minute
         self._buckets: Dict[str, Tuple[float, float]] = {}  # client -> (tokens, last refill time)
+        self._redis_getter = redis_getter
+
+    def allow_shared(self, client: str) -> Tuple[bool, float]:
+        """Redis-backed check when Redis is available, else the in-process bucket. Blocking (run it in a thread)."""
+        redis_client = self._redis_getter() if self._redis_getter and self.per_minute > 0 else None
+        if redis_client is not None:
+            now = time.time()
+            window = int(now // 60)
+            key = f"rag:ratelimit:{client}:{window}"
+            try:
+                count = int(redis_client.incr(key))
+                if count == 1:
+                    redis_client.expire(key, 120)
+                if count <= self.per_minute:
+                    return True, 0.0
+                return False, (window + 1) * 60 - now
+            except Exception as e:
+                logger.warning(f"Rate limiter: Redis failed ({e}); using the in-process limit")
+        return self.allow(client)
 
     def allow(self, client: str, now: Optional[float] = None) -> Tuple[bool, float]:
-        """Returns (allowed, seconds until the next token)."""
+        """In-process token bucket. Returns (allowed, seconds until the next token)."""
         if self.per_minute <= 0:
             return True, 0.0
         now = time.monotonic() if now is None else now
@@ -902,7 +991,7 @@ class RateLimiter:
         return False, (1.0 - tokens) / rate
 
 
-rate_limiter = RateLimiter(config.RATE_LIMIT_PER_MINUTE)
+rate_limiter = RateLimiter(config.RATE_LIMIT_PER_MINUTE, redis_getter=lambda: coordinator.cache.redis_client)
 RATE_LIMITED_PATHS = ("/api/v1/query", "/api/v1/query/stream")
 UPLOAD_PATH = "/api/v1/documents/upload"
 BULK_PATHS = (UPLOAD_PATH, "/api/v1/documents/ingest/batch")
@@ -921,7 +1010,7 @@ async def limit_requests(request: Request, call_next):
             return JSONResponse(status_code=413, content={"detail": f"Request body is larger than {limit_mb:g} MB."})
     if request.method == "POST" and request.url.path in RATE_LIMITED_PATHS:
         client = _presented_key(request) or (request.client.host if request.client else "unknown")
-        allowed, retry_after = rate_limiter.allow(hashlib.sha256(client.encode()).hexdigest())
+        allowed, retry_after = await asyncio.to_thread(rate_limiter.allow_shared, hashlib.sha256(client.encode()).hexdigest())
         if not allowed:
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded; slow down."},
                                 headers={"Retry-After": str(max(1, int(retry_after + 0.999)))})
@@ -1291,6 +1380,24 @@ async def query_stream(req: DistributedQueryRequest):
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/v1/auth/whoami")
+async def whoami(request: Request):
+    """Whether auth is on, and the caller's role (so the UI can hide what it can't do)."""
+    enabled = bool(_key_roles())
+    return {"auth_enabled": enabled, "role": getattr(request.state, "role", None) if enabled else "admin"}
+
+
+@app.post("/api/v1/auth/stream-token")
+async def stream_token(request: Request):
+    """A signed, short-lived token for GET /cluster/events?token=… (EventSource can't send headers, and the API key
+    shouldn't end up in URLs and access logs)."""
+    roles = _key_roles()
+    if not roles:
+        return {"token": "", "expires_at": None}
+    token, expires = issue_stream_token(request.state.role, roles)
+    return {"token": token, "expires_at": expires}
 
 
 @app.get("/api/v1/cluster/status")

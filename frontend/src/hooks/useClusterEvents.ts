@@ -32,7 +32,15 @@ const FEED_TYPES: FeedEventType[] = [
 ];
 
 // Events that can change the document catalog, so views showing it should refetch
-const CATALOG_EVENTS = new Set<FeedEventType>(["document_ingested", "document_deleted", "repair_completed", "fault_injected", "node_up", "node_down", "node_removed"]);
+const CATALOG_EVENTS = new Set<FeedEventType>([
+  "document_ingested",
+  "document_deleted",
+  "repair_completed",
+  "fault_injected",
+  "node_up",
+  "node_down",
+  "node_removed",
+]);
 
 export interface ClusterFeed {
   status: ClusterStatus | null;
@@ -51,31 +59,71 @@ export function useClusterEvents(apiKey: string, maxEvents = 200): ClusterFeed {
   const seen = useRef(new Set<number>());
 
   useEffect(() => {
-    const source = new EventSource(eventsUrl(apiKey));
-    source.onopen = () => setConnected(true);
-    source.onerror = () => {
-      setConnected(source.readyState === EventSource.OPEN);
-      // EventSource hides the HTTP status; a plain request tells us if the failure was a 401 (it notifies the app)
-      if (source.readyState !== EventSource.OPEN) api.status().catch(() => {});
+    let source: EventSource | null = null;
+    let disposed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+
+    // With an API key, the stream URL carries a signed stream token (fetched with the key in a header). When the
+    // stream closes for good (e.g. the token expired), get a new token and reconnect.
+    const connect = () => {
+      if (!apiKey) {
+        open("");
+        return;
+      }
+      api
+        .streamToken()
+        .then((t) => !disposed && open(t.token))
+        .catch(() => {
+          if (!disposed) retry = setTimeout(connect, 3000);
+        });
     };
 
-    source.addEventListener("cluster_status", (e) => {
-      setStatus(JSON.parse((e as MessageEvent).data));
-      setConnected(true);
-    });
+    const open = (token: string) => {
+      const es = new EventSource(eventsUrl(token));
+      source = es;
+      attach(es);
+    };
 
-    for (const type of FEED_TYPES) {
-      source.addEventListener(type, (e) => {
-        const msg = e as MessageEvent;
-        const id = Number(msg.lastEventId);
-        if (seen.current.has(id)) return;
-        seen.current.add(id);
-        const { timestamp, ...data } = JSON.parse(msg.data);
-        setEvents((prev) => [{ id, type, timestamp, data }, ...prev].slice(0, maxEvents));
-        if (CATALOG_EVENTS.has(type)) setCatalogVersion((v) => v + 1);
+    const attach = (es: EventSource) => {
+      es.onopen = () => setConnected(true);
+      es.onerror = () => {
+        setConnected(es.readyState === EventSource.OPEN);
+        // EventSource hides the HTTP status; a plain request tells us if the failure was a 401 (it notifies the app)
+        if (es.readyState !== EventSource.OPEN) api.status().catch(() => {});
+        // A rejected stream (expired token) is closed for good; EventSource only retries network errors itself
+        if (apiKey && es.readyState === EventSource.CLOSED && !disposed) {
+          es.close();
+          retry = setTimeout(connect, 2000);
+        }
+      };
+      const source = es; // listeners below attach to this connection
+
+      source.addEventListener("cluster_status", (e) => {
+        setStatus(JSON.parse((e as MessageEvent).data));
+        setConnected(true);
       });
-    }
-    return () => source.close();
+
+      for (const type of FEED_TYPES) {
+        source.addEventListener(type, (e) => {
+          const msg = e as MessageEvent;
+          const id = Number(msg.lastEventId);
+          if (seen.current.has(id)) return;
+          seen.current.add(id);
+          const { timestamp, ...data } = JSON.parse(msg.data);
+          setEvents((prev) =>
+            [{ id, type, timestamp, data }, ...prev].slice(0, maxEvents),
+          );
+          if (CATALOG_EVENTS.has(type)) setCatalogVersion((v) => v + 1);
+        });
+      }
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      clearTimeout(retry);
+      source?.close();
+    };
   }, [apiKey, maxEvents]);
 
   return { status, events, connected, catalogVersion };

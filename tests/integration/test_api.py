@@ -1,6 +1,7 @@
 """HTTP-level tests for the Phase A endpoints, against in-process shards (no lifespan, no Redis, mock LLM)."""
 import asyncio
 import json
+import time
 
 import grpc
 import httpx
@@ -194,9 +195,16 @@ async def test_api_key_auth(api, monkeypatch):
     assert (await client.get("/api/v1/cluster/status", headers={"Authorization": "Bearer wrong"})).status_code == 401
     assert (await client.get("/api/v1/cluster/status", headers={"Authorization": "Bearer s3cret"})).status_code == 200
     assert (await client.get("/api/v1/cluster/status", headers={"X-API-Key": "s3cret"})).status_code == 200
-    # The query-string key is only for the event stream (EventSource can't set headers)
+    # API keys never go in URLs; the event stream takes a short-lived signed token instead
     assert (await client.get("/api/v1/cluster/status?api_key=s3cret")).status_code == 401
     assert (await client.get("/api/v1/cluster/events")).status_code == 401
+    assert (await client.get("/api/v1/cluster/events?token=1.admin.forged")).status_code == 401
+    token = (await client.post("/api/v1/auth/stream-token", headers={"X-API-Key": "s3cret"})).json()["token"]
+    roles = svc._key_roles()
+    assert svc.verify_stream_token(token, roles) == "admin"
+    assert svc.verify_stream_token(token, roles, now=time.time() + config.STREAM_TOKEN_SECONDS + 1) is None  # expired
+    assert svc.verify_stream_token(token.replace("admin", "writer"), roles) is None  # tampered
+    assert (await client.get("/api/v1/cluster/status?token=" + token)).status_code == 401  # only valid on /events
     # Preflight from an allowed origin still works without a key; other origins get no CORS grant
     pre = await client.options("/api/v1/query", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
     assert pre.status_code == 200 and pre.headers["access-control-allow-origin"] == "http://localhost:5173"
@@ -205,6 +213,38 @@ async def test_api_key_auth(api, monkeypatch):
 
     monkeypatch.setattr(config, "API_KEY", "")
     assert (await client.get("/api/v1/cluster/status")).status_code == 200
+
+
+async def test_api_key_roles(api, monkeypatch):
+    client, _, _ = api
+    monkeypatch.setattr(config, "API_KEY", "")
+    monkeypatch.setattr(config, "API_KEYS", "r-key:reader,w-key:writer,a-key:admin")
+    hdr = lambda k: {"X-API-Key": k}
+    assert (await client.get("/api/v1/auth/whoami", headers=hdr("r-key"))).json() == {"auth_enabled": True, "role": "reader"}
+    doc = {"doc_id": "roles", "text": "Role based access control."}
+    assert (await client.post("/api/v1/documents/ingest", json=doc, headers=hdr("r-key"))).status_code == 403
+    assert (await client.post("/api/v1/documents/ingest", json=doc, headers=hdr("w-key"))).status_code == 200
+    assert (await client.post("/api/v1/query", json={"query": "rbac?"}, headers=hdr("r-key"))).status_code == 200
+    assert (await client.get("/api/v1/documents", headers=hdr("r-key"))).status_code == 200
+    assert (await client.post("/api/v1/cluster/repair", headers=hdr("w-key"))).status_code == 403
+    assert (await client.post("/api/v1/cluster/repair", headers=hdr("a-key"))).status_code == 200
+    assert (await client.delete("/api/v1/documents/roles", headers=hdr("r-key"))).status_code == 403
+    assert (await client.delete("/api/v1/documents/roles", headers=hdr("w-key"))).status_code == 200
+    # A reader's stream token carries the reader role
+    token = (await client.post("/api/v1/auth/stream-token", headers=hdr("r-key"))).json()["token"]
+    assert svc.verify_stream_token(token, svc._key_roles()) == "reader"
+
+
+def test_rate_limit_is_shared_through_redis():
+    from tests.fakes import FakeRedis
+    redis = FakeRedis()
+    a = svc.RateLimiter(per_minute=3, redis_getter=lambda: redis)
+    b = svc.RateLimiter(per_minute=3, redis_getter=lambda: redis)  # a second coordinator
+    results = [a.allow_shared("c")[0], b.allow_shared("c")[0], a.allow_shared("c")[0], b.allow_shared("c")[0]]
+    assert results == [True, True, True, False]
+    allowed, retry_after = a.allow_shared("c")
+    assert not allowed and 0 < retry_after <= 60
+    assert a.allow_shared("other")[0]
 
 
 async def test_oversized_json_body_is_rejected(api, monkeypatch):

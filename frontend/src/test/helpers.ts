@@ -26,6 +26,7 @@ export function mockFetch(routes: Record<string, Route>) {
 export class FakeEventSource {
   static instances: FakeEventSource[] = [];
   static readonly OPEN = 1;
+  static readonly CLOSED = 2;
   readyState = 0;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;

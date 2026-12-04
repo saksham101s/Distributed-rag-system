@@ -150,14 +150,16 @@ const json = (body: unknown): RequestInit & { headers: Record<string, string> } 
   body: JSON.stringify(body),
 });
 
-/** URL for the cluster event stream. EventSource can't send headers, so the key goes in the query string. */
-export function eventsUrl(apiKey: string): string {
+/** URL for the cluster event stream. EventSource can't send headers, so it carries a short-lived signed stream
+ * token (from api.streamToken) rather than the API key, which would end up in URLs and access logs. */
+export function eventsUrl(token: string): string {
   const base = `${API_BASE}/api/v1/cluster/events`;
-  return apiKey ? `${base}?api_key=${encodeURIComponent(apiKey)}` : base;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
 export const api = {
   status: () => request<ClusterStatus>("/api/v1/cluster/status"),
+  streamToken: () => request<{ token: string; expires_at: number | null }>("/api/v1/auth/stream-token", { method: "POST" }),
   repair: () => request<RepairSummary>("/api/v1/cluster/repair", { method: "POST" }),
   documents: () => request<{ total: number; documents: DocumentEntry[]; errors: string[] }>("/api/v1/documents?limit=1000"),
   document: (docId: string) => request<DocumentDetail>(`/api/v1/documents/${encodeURIComponent(docId)}`),

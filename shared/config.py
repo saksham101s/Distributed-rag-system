@@ -110,11 +110,17 @@ class SystemConfig(BaseModel):
     # Optional shared API key. When set, every /api/v1 route needs `Authorization: Bearer <key>` or `X-API-Key: <key>`
     # (or `?api_key=` on GET /cluster/events, since EventSource can't send headers). Empty means no auth (dev default).
     API_KEY: str = os.getenv("API_KEY", "")
+    # More keys with roles: "key1:reader,key2:writer,key3:admin". reader = read + query; writer = + ingest/upload/
+    # delete; admin = + repair, add/remove shards, chaos. API_KEY above is an admin key.
+    API_KEYS: str = os.getenv("API_KEYS", "")
+    # Lifetime of the signed tokens the UI uses for the event stream (so the API key never goes in a URL)
+    STREAM_TOKEN_SECONDS: int = int(os.getenv("STREAM_TOKEN_SECONDS", "3600"))
     # Comma-separated browser origins allowed to call the API cross-origin; "" = same-origin only, "*" = any
     CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "")
     # Largest JSON request body (uploads use MAX_UPLOAD_MB instead)
     MAX_REQUEST_MB: float = float(os.getenv("MAX_REQUEST_MB", "2"))
-    # Queries per minute per client (API key, else IP) on /query and /query/stream; 0 = unlimited
+    # Queries per minute per client (API key, else IP) on /query and /query/stream; 0 = unlimited.
+    # Counted in Redis (shared by every coordinator) when it's reachable, else per process.
     RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "0"))
 
     def shard_nodes(self) -> List[Tuple[str, str, int]]:

@@ -42,6 +42,7 @@ describe("App", () => {
     mockFetch({
       "/cluster/status": (_u, init) => (authorized(init) ? jsonResponse(status) : jsonResponse({ detail: "Missing or invalid API key." }, 401)),
       "/documents": (_u, init) => (authorized(init) ? jsonResponse({ total: 0, documents: [], errors: [] }) : jsonResponse({}, 401)),
+      "/auth/stream-token": (_u, init) => (authorized(init) ? jsonResponse({ token: "tok-good", expires_at: 0 }) : jsonResponse({}, 401)),
     });
     render(<App />);
     const input = await screen.findByLabelText("API key");
@@ -55,8 +56,9 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
     await screen.findByRole("button", { name: /sign out/i });
     expect(localStorage.getItem("rag.apiKey")).toBe("good-key");
-    // The event stream reconnects with the key in the query string
-    expect(FakeEventSource.instances[FakeEventSource.instances.length - 1]?.url).toContain("api_key=good-key");
+    // The event stream reconnects with a signed stream token, never the API key itself
+    await waitFor(() => expect(FakeEventSource.instances[FakeEventSource.instances.length - 1]?.url).toContain("token=tok-good"));
+    expect(FakeEventSource.instances.every((s) => !s.url.includes("good-key"))).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
     expect(await screen.findByLabelText("API key")).toBeTruthy();

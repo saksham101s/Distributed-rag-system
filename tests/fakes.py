@@ -30,6 +30,9 @@ class FakeRedis:
         entry = self._live(key)
         return entry[0] if entry else None
 
+    def expire(self, key, seconds):
+        return self.pexpire(key, int(seconds * 1000))
+
     def pexpire(self, key, ms):
         entry = self._live(key)
         if not entry:
