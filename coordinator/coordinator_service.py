@@ -16,10 +16,10 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import make_asgi_app
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from pydantic import BaseModel, Field
 import grpc
 
@@ -1069,8 +1069,12 @@ if _cors_origins:
         allow_headers=["Authorization", "X-API-Key", "Content-Type"],
     )
 
-# Mount Prometheus metrics exporter route
-app.mount("/metrics", make_asgi_app())
+@app.get("/metrics", include_in_schema=False)
+@app.get("/metrics/", include_in_schema=False)
+async def metrics() -> Response:
+    """Prometheus exposition (open, no auth). A plain route, not `app.mount`: a mount only answers `/metrics/`, so
+    Prometheus' default `/metrics` scrape got a 404 and the target showed as down."""
+    return Response(generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
 instrument_fastapi(app)
 
 

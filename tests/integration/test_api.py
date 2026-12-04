@@ -332,3 +332,12 @@ async def test_healthz_is_not_ready_while_models_load(api, monkeypatch):
     assert r.status_code == 503 and r.json()["status"] == "warming_up"
     monkeypatch.setitem(svc._models_ready, "ready", True)
     assert (await client.get("/healthz")).status_code == 200
+
+
+async def test_metrics_served_at_the_path_prometheus_scrapes(api, monkeypatch):
+    client, _, _ = api
+    monkeypatch.setattr(config, "API_KEY", "s3cret")  # stays open
+    for path in ("/metrics", "/metrics/"):
+        r = await client.get(path)
+        assert r.status_code == 200, path
+        assert "rag_query_latency_seconds" in r.text and r.headers["content-type"].startswith("text/plain")
