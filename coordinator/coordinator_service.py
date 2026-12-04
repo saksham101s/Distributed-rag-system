@@ -85,6 +85,9 @@ class CoordinatorState:
         # shard_id -> unix time it was first seen down (persisted); tombstones newer than that are kept until it's back
         self._known_down_since: Dict[str, float] = {}
         self._event_seq = 0  # last shared event (from other coordinators) re-published here
+        # Catalog cache: (epoch, time, holders) from the last clean full listing; any change bumps the epoch
+        self._catalog_epoch = 0
+        self._catalog: Optional[Tuple[int, float, Dict[str, Dict[str, vector_service_pb2.DocumentSummary]]]] = None
         # Unix time of the oldest write (by any coordinator) that missed a replica and no clean repair has fixed yet
         self.repair_pending_since: Optional[float] = None
         self._lock = asyncio.Lock()
@@ -102,6 +105,7 @@ class CoordinatorState:
         self._repair_baseline: Optional[Dict[str, Any]] = None
         self._passes_since_full = 0
         self.events = EventBus()
+        self.events.listeners.append(self._invalidate_catalog)
         # shard_id -> last injected fault {"mode", "latency_ms"} (dev-only chaos endpoints)
         self.faults: Dict[str, Dict[str, Any]] = {}
         # Durable tombstones + node registry (Redis, or memory). `tombstones` above is the in-process copy.
@@ -714,26 +718,48 @@ class CoordinatorState:
             "replication_status": status,
         }
 
+    def _invalidate_catalog(self, _event_type: str = ""):
+        self._catalog_epoch += 1
+
+    async def _catalog_listings(self) -> Tuple[Dict[str, Dict[str, vector_service_pb2.DocumentSummary]], List[str]]:
+        """Full listing for the catalog, cached until an event (ingest, delete, repair, membership, fault, or one
+        from another coordinator) invalidates it, or for CATALOG_CACHE_SECONDS. Listings with errors aren't cached."""
+        cached = self._catalog
+        if (cached and cached[0] == self._catalog_epoch and config.CATALOG_CACHE_SECONDS > 0
+                and time.time() - cached[1] < config.CATALOG_CACHE_SECONDS):
+            return cached[2], []
+        epoch = self._catalog_epoch
+        holders, errors = await self._collect_listings()
+        if not errors and epoch == self._catalog_epoch:
+            self._catalog = (epoch, time.time(), holders)
+        return holders, errors
+
     async def list_documents(self) -> Dict[str, Any]:
         """Catalog of every document on the healthy shards, newest first."""
-        holders, errors = await self._collect_listings()
+        holders, errors = await self._catalog_listings()
         docs = [self._describe_document(doc_id, held) for doc_id, held in holders.items()]
         docs.sort(key=lambda d: d["doc_version"], reverse=True)
         return {"documents": docs, "errors": errors}
 
-    async def get_document(self, doc_id: str) -> Optional[Dict[str, Any]]:
+    async def get_document(self, doc_id: str, retry: bool = True) -> Optional[Dict[str, Any]]:
         """Catalog entry plus chunk texts for one document, or None if no healthy shard holds it."""
-        holders, _ = await self._collect_listings()
+        holders, _ = await self._catalog_listings()
         held = holders.get(doc_id)
         if not held:
             return None
         entry = self._describe_document(doc_id, held)
         stubs = await self.get_active_stubs()
         source = next(r["shard_id"] for r in entry["replicas"] if not r["stale"])
-        fetched = await asyncio.wait_for(
-            stubs[source].FetchDocument(vector_service_pb2.FetchDocumentRequest(doc_id=doc_id, omit_embeddings=True)),
-            timeout=WRITE_TIMEOUT_SECONDS,
-        )
+        try:
+            fetched = await asyncio.wait_for(
+                stubs[source].FetchDocument(vector_service_pb2.FetchDocumentRequest(doc_id=doc_id, omit_embeddings=True)),
+                timeout=WRITE_TIMEOUT_SECONDS,
+            )
+        except (grpc.aio.AioRpcError, KeyError):
+            if not retry:
+                raise
+            self._invalidate_catalog()  # the cached listing was out of date: list again
+            return await self.get_document(doc_id, retry=False)
         entry["chunks"] = [
             {"chunk_id": c.chunk_id, "chunk_index": c.chunk_index, "text": c.text}
             for c in sorted(fetched.chunks, key=lambda c: c.chunk_index)
@@ -879,13 +905,14 @@ class RateLimiter:
 rate_limiter = RateLimiter(config.RATE_LIMIT_PER_MINUTE)
 RATE_LIMITED_PATHS = ("/api/v1/query", "/api/v1/query/stream")
 UPLOAD_PATH = "/api/v1/documents/upload"
+BULK_PATHS = (UPLOAD_PATH, "/api/v1/documents/ingest/batch")
 
 
 @app.middleware("http")
 async def limit_requests(request: Request, call_next):
     """413 for oversized bodies (by Content-Length), 429 when a client exceeds RATE_LIMIT_PER_MINUTE on queries."""
     if request.method in ("POST", "PUT", "PATCH"):
-        limit_mb = config.MAX_UPLOAD_MB + 1 if request.url.path == UPLOAD_PATH else config.MAX_REQUEST_MB
+        limit_mb = config.MAX_UPLOAD_MB + 1 if request.url.path in BULK_PATHS else config.MAX_REQUEST_MB
         try:
             length = int(request.headers.get("content-length", "0"))
         except ValueError:
@@ -1057,6 +1084,31 @@ async def ingest_document(req: IngestDocRequest):
     return _ingest_response(result)
 
 
+class BatchIngestRequest(BaseModel):
+    documents: List[IngestDocRequest] = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/v1/documents/ingest/batch")
+async def ingest_documents_batch(req: BatchIngestRequest):
+    """Ingests up to 100 documents in one request. Each document succeeds or fails on its own:
+    `results[i]` is the normal ingest response plus `status`, or `{doc_id, status: "failed", status_code, detail}`."""
+    sem = asyncio.Semaphore(4)
+
+    async def one(doc: IngestDocRequest) -> Dict[str, Any]:
+        if not doc.text.strip():
+            return {"doc_id": doc.doc_id, "status": "failed", "status_code": 400, "detail": "Document text cannot be empty."}
+        async with sem:
+            try:
+                result = await coordinator.ingest(doc.doc_id, doc.text, doc.metadata, doc.replication_factor, doc.write_quorum)
+                return _ingest_response(result).model_dump()
+            except HTTPException as e:
+                return {"doc_id": doc.doc_id, "status": "failed", "status_code": e.status_code, "detail": e.detail}
+
+    results = await asyncio.gather(*(one(d) for d in req.documents))
+    failed = sum(1 for r in results if r["status"] == "failed")
+    return {"results": results, "succeeded": len(results) - failed, "failed": failed}
+
+
 @app.post("/api/v1/documents/upload", response_model=IngestDocResponse)
 async def upload_document(
     file: UploadFile = File(...),
@@ -1065,7 +1117,7 @@ async def upload_document(
     write_quorum: Optional[int] = Form(default=None, ge=1, le=16),
     metadata: Optional[str] = Form(default=None, description="JSON object merged into the document metadata"),
 ):
-    """Ingests an uploaded .txt/.md/.pdf file. doc_id defaults to a slug of the filename."""
+    """Ingests an uploaded .txt/.md/.pdf/.docx/.html file. doc_id defaults to a slug of the filename."""
     max_bytes = int(config.MAX_UPLOAD_MB * 1024 * 1024)
     data = await file.read(max_bytes + 1)
     if len(data) > max_bytes:

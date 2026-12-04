@@ -73,3 +73,24 @@ def test_llm_generator_mock():
     assert len(rag_resp.sources) == 1
     assert "Mock answer" in rag_resp.answer and "[Source 1]" in rag_resp.answer
     assert rag_resp.sources[0].doc_id == "doc_test"
+
+
+def test_embedding_cache_reuses_vectors(monkeypatch):
+    import numpy as np
+    from shared.embeddings import EmbeddingsEngine
+    engine = EmbeddingsEngine(cache_size=3)
+    encoded = []
+
+    def fake_encode(texts):
+        encoded.append(list(texts))
+        return np.stack([np.full(engine.dim, len(t), dtype=np.float32) for t in texts])
+
+    monkeypatch.setattr(engine, "_encode", fake_encode)
+    a = engine.embed_batch(["one", "three", "one"])
+    assert encoded == [["one", "three"]]              # duplicates in a call embedded once
+    b = engine.embed_batch(["three", "fourth", "one"])
+    assert encoded[-1] == ["fourth"]                  # only the unseen text hits the model
+    assert np.array_equal(a[1], b[0]) and np.array_equal(a[0], b[2])
+    engine.embed_batch(["x1", "x2"])                  # LRU capacity 3: the oldest entries are evicted
+    assert len(engine._cache) == 3
+    assert (engine.cache_hits, engine.cache_misses) == (2, 6)  # misses count positions (incl. the in-call duplicate)

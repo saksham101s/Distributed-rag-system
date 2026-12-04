@@ -18,6 +18,9 @@ class SystemConfig(BaseModel):
     # workers busy-wait after each search and starve the Python work that follows (hybrid p50 60 ms → 12 ms). 0 = FAISS default.
     FAISS_THREADS: int = int(os.getenv("FAISS_THREADS", "1"))
 
+    # LRU cache of embeddings keyed by text (re-ingested chunks and repeated queries skip the model); 0 = off
+    EMBED_CACHE_SIZE: int = int(os.getenv("EMBED_CACHE_SIZE", "50000"))
+
     # Document Chunking Configuration
     DEFAULT_CHUNK_SIZE: int = int(os.getenv("DEFAULT_CHUNK_SIZE", "500"))
     DEFAULT_CHUNK_OVERLAP: int = int(os.getenv("DEFAULT_CHUNK_OVERLAP", "50"))
@@ -97,6 +100,9 @@ class SystemConfig(BaseModel):
 
     # File upload ingest
     MAX_UPLOAD_MB: float = float(os.getenv("MAX_UPLOAD_MB", "10"))
+    # The document catalog (GET /documents) is cached until something changes it, or for at most this long
+    # (a safety net for changes this coordinator can't see, e.g. a shard restarted from an old snapshot)
+    CATALOG_CACHE_SECONDS: float = float(os.getenv("CATALOG_CACHE_SECONDS", "10"))
 
     # Dev-only fault injection endpoints (coordinator) and SetFault RPC (shards). Never enable in production.
     CHAOS_ENABLED: bool = os.getenv("CHAOS_ENABLED", "false").lower() in ("1", "true", "yes")

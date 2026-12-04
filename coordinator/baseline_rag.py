@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -98,4 +99,8 @@ async def health_check():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    import argparse
+    parser = argparse.ArgumentParser(description="Single-node baseline RAG server (for comparison with the cluster)")
+    # Not 8000, so it can run next to the coordinator
+    parser.add_argument("--port", type=int, default=int(os.getenv("BASELINE_PORT", "8001")))
+    uvicorn.run(app, host="0.0.0.0", port=parser.parse_args().port)

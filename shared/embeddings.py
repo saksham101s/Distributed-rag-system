@@ -1,6 +1,9 @@
+import hashlib
 import logging
 import threading
+from collections import OrderedDict
 from typing import List
+
 import numpy as np
 
 from shared.config import config
@@ -9,13 +12,26 @@ logger = logging.getLogger("EmbeddingsEngine")
 
 
 class EmbeddingsEngine:
-    """Wraps a local SentenceTransformers embedding model (default all-MiniLM-L6-v2)."""
+    """Wraps a local SentenceTransformers embedding model (default all-MiniLM-L6-v2).
 
-    def __init__(self, model_name: str = config.EMBEDDING_MODEL_NAME, dim: int = config.EMBEDDING_DIM):
+    - Model calls are serialized: the model already uses every core, and concurrent calls (parallel ingests)
+      oversubscribe them (measured: 78 → 53 chunks/s with 4 at once on an 12-thread CPU).
+    - An LRU cache keyed by text skips chunks it has seen: re-ingesting an edited document only embeds the chunks
+      that changed (sentence chunking keeps unchanged boundaries), and repeated queries skip the model.
+    """
+
+    def __init__(self, model_name: str = config.EMBEDDING_MODEL_NAME, dim: int = config.EMBEDDING_DIM,
+                 cache_size: int = config.EMBED_CACHE_SIZE):
         self.model_name = model_name
         self.dim = dim
         self._model = None
         self._load_lock = threading.Lock()
+        self._encode_lock = threading.Lock()
+        self._cache: "OrderedDict[bytes, np.ndarray]" = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.cache_size = cache_size
+        self.cache_hits = 0
+        self.cache_misses = 0
 
     @property
     def model(self):
@@ -28,17 +44,47 @@ class EmbeddingsEngine:
                     self._model = SentenceTransformer(self.model_name)
         return self._model
 
+    def _key(self, text: str) -> bytes:
+        return hashlib.blake2b(f"{self.model_name}\x00{text}".encode("utf-8"), digest_size=16).digest()
+
+    def _encode(self, texts: List[str]) -> np.ndarray:
+        with self._encode_lock:
+            vecs = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)
+        return np.asarray(vecs, dtype=np.float32)
+
     def embed_text(self, text: str) -> np.ndarray:
         """Embeds a single string into a normalized float32 vector."""
-        vec = self.model.encode([text], convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)[0]
-        return vec.astype(np.float32)
+        return self.embed_batch([text])[0]
 
     def embed_batch(self, texts: List[str]) -> np.ndarray:
-        """Embeds a list of strings into a normalized float32 matrix (N x dim)."""
+        """Embeds a list of strings into a normalized float32 matrix (N x dim), reusing cached vectors."""
         if not texts:
             return np.empty((0, self.dim), dtype=np.float32)
-        vecs = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)
-        return vecs.astype(np.float32)
+        if self.cache_size <= 0:
+            return self._encode(texts)
+        keys = [self._key(t) for t in texts]
+        out: List[np.ndarray] = [None] * len(texts)  # type: ignore[list-item]
+        with self._cache_lock:
+            for i, k in enumerate(keys):
+                vec = self._cache.get(k)
+                if vec is not None:
+                    self._cache.move_to_end(k)
+                    out[i] = vec
+        missing = [i for i, v in enumerate(out) if v is None]
+        if missing:
+            # Duplicate texts within one call are embedded once
+            unique = list(dict.fromkeys(texts[i] for i in missing))
+            encoded = dict(zip(unique, self._encode(unique)))
+            with self._cache_lock:
+                for text, vec in encoded.items():
+                    self._cache[self._key(text)] = vec
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
+            for i in missing:
+                out[i] = encoded[texts[i]]
+        self.cache_hits += len(texts) - len(missing)
+        self.cache_misses += len(missing)
+        return np.vstack(out).astype(np.float32, copy=False)
 
 
 # Global singleton instance

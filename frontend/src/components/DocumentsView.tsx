@@ -4,7 +4,7 @@ import { breakable, formatBytes, timeAgo } from "../lib/format";
 import { Icon } from "./Icon";
 import { EmptyState, ErrorBanner, Pill, Section, ShardBadge, Tone } from "./ui";
 
-const ACCEPT = ".txt,.md,.markdown,.rst,.csv,.log,.pdf";
+const ACCEPT = ".txt,.md,.markdown,.rst,.csv,.log,.pdf,.docx,.html,.htm";
 
 const STATUS_LABEL: Record<ReplicationStatus, { tone: Tone; label: string; help: string }> = {
   ok: { tone: "ok", label: "Replicated", help: "Every ring-assigned shard has the latest version" },
@@ -119,7 +119,7 @@ function UploadPanel({ onIngested }: { onIngested: () => void }) {
         >
           <Icon name="upload" size={22} />
           <p>
-            Drop <strong>.txt</strong>, <strong>.md</strong> or <strong>.pdf</strong> files here, or{" "}
+            Drop <strong>.txt</strong>, <strong>.md</strong>, <strong>.pdf</strong>, <strong>.docx</strong> or <strong>.html</strong> files here, or{" "}
             <button type="button" className="link-button" onClick={() => inputRef.current?.click()}>
               choose files
             </button>

@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from pydantic import BaseModel
 
@@ -47,6 +47,8 @@ class EventBus:
         self.history: Deque[ClusterEvent] = deque(maxlen=history_size)
         self.outbox: List[Dict[str, Any]] = []
         self._outbox_limit = history_size
+        # Called with the event type for every notable (non-status) event, e.g. to invalidate caches
+        self.listeners: List[Callable[[str], None]] = []
 
     def take_outbox(self) -> List[Dict[str, Any]]:
         out, self.outbox = self.outbox, []
@@ -68,6 +70,8 @@ class EventBus:
                 remote: bool = False, broadcast: bool = True) -> ClusterEvent:
         event = ClusterEvent(id=next(self._ids), type=event_type, timestamp=timestamp or time.time(), data=data)
         if event_type != "cluster_status":
+            for listener in self.listeners:
+                listener(event_type)
             self.history.append(event)
             if not remote and event_type not in LOCAL_ONLY_EVENTS:
                 self.outbox = (self.outbox + [{"type": event_type, "timestamp": event.timestamp, "data": data}])[-self._outbox_limit:]

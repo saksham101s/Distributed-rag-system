@@ -235,3 +235,41 @@ def test_rate_limiter_refills_over_time():
     assert not allowed and 0.9 < wait <= 1.0
     assert limiter.allow("c", now=1.5)[0]
     assert svc.RateLimiter(per_minute=0).allow("c")[0]
+
+
+async def test_batch_ingest_reports_each_document(api):
+    client, _, _ = api
+    r = await client.post("/api/v1/documents/ingest/batch", json={"documents": [
+        {"doc_id": "b1", "text": "Batch document one about gossip protocols."},
+        {"doc_id": "b2", "text": "   "},
+        {"doc_id": "b3", "text": "Batch document three about vector clocks.", "replication_factor": 1},
+    ]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["succeeded"], body["failed"]) == (2, 1)
+    assert [x["status"] for x in body["results"]] == ["success", "failed", "success"]
+    assert body["results"][1]["status_code"] == 400
+    assert {d["doc_id"] for d in (await client.get("/api/v1/documents")).json()["documents"]} == {"b1", "b3"}
+
+
+async def test_catalog_is_cached_until_something_changes(api):
+    client, coord, _ = api
+    await _ingest(client, "c1", "Catalog caching keeps listings cheap.")
+    calls = 0
+    real = coord._collect_listings
+
+    async def counting(*a, **k):
+        nonlocal calls
+        calls += 1
+        return await real(*a, **k)
+
+    coord._collect_listings = counting
+    for _ in range(3):
+        assert (await client.get("/api/v1/documents")).json()["total"] == 1
+    assert (await client.get("/api/v1/documents/c1")).status_code == 200
+    assert calls == 1                             # one shard fan-out served four requests
+    await _ingest(client, "c2", "A new document invalidates the catalog.")
+    assert (await client.get("/api/v1/documents")).json()["total"] == 2
+    await client.delete("/api/v1/documents/c1")
+    assert (await client.get("/api/v1/documents")).json()["total"] == 1
+    assert calls == 3
