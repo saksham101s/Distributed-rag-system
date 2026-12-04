@@ -132,9 +132,18 @@ export function TelemetryStrip({
           <span>
             {telemetry.candidates_retrieved} hits → {telemetry.unique_results} unique
           </span>
+          {telemetry.stragglers_skipped && telemetry.stragglers_skipped.length > 0 && (
+            <Pill
+              tone="info"
+              title={`Didn't wait for ${telemetry.stragglers_skipped.join(", ")}: the shards that answered already hold a replica of every document`}
+            >
+              {telemetry.stragglers_skipped.length} straggler skipped
+            </Pill>
+          )}
           {telemetry.retrieval_mode && (
             <span title={telemetry.retrieval_mode === "hybrid" ? "Vector + BM25 keyword search, fused by reciprocal rank" : "Vector search only"}>
               {telemetry.retrieval_mode}
+              {telemetry.reranked ? " + rerank" : ""}
             </span>
           )}
           <span>scatter {formatMs(telemetry.total_scatter_latency_ms)}</span>
@@ -153,7 +162,7 @@ export function TelemetryStrip({
         </thead>
         <tbody>
           {metrics.map(([shardId, m]) => (
-            <tr key={shardId} className={m.status === "failed" ? "failed" : undefined}>
+            <tr key={shardId} className={m.status === "success" ? undefined : m.status}>
               <td>
                 <ShardBadge shardId={shardId} />
               </td>
@@ -164,6 +173,10 @@ export function TelemetryStrip({
                 {m.status === "failed" ? (
                   <span className="error-text" title={m.error}>
                     <Icon name="down" size={14} /> {m.error === "Timeout" ? "timed out" : "failed"} after {formatMs(m.latency_ms)}
+                  </span>
+                ) : m.status === "skipped" ? (
+                  <span className="muted" title="Slow shard; its documents were already searched on their other replicas">
+                    skipped after {formatMs(m.latency_ms)}
                   </span>
                 ) : (
                   formatMs(m.latency_ms)

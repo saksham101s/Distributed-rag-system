@@ -38,7 +38,7 @@ describe("ChatView", () => {
     await waitFor(() => expect(screen.getByText(/total 40 ms/)).toBeTruthy());
     expect(screen.getByText(/also on/i)).toBeTruthy();
     expect(screen.getByText("all shards")).toBeTruthy();
-    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({ query: "How does Raft work?", top_k: 5 });
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({ query: "How does Raft work?", top_k: 5, mode: "hybrid" });
   });
 
   it("shows the server error message", async () => {

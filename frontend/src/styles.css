@@ -1117,7 +1117,7 @@ textarea {
 /* ---------- Cluster ---------- */
 .stat-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 12px;
 }
 .stat {
@@ -1258,6 +1258,32 @@ textarea {
   background: var(--warn-soft);
   padding: 5px 8px;
   border-radius: var(--radius-sm);
+}
+.shard-membership {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.add-shard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+}
+.add-shard input {
+  width: 150px;
+}
+.shard-latency tr.skipped td {
+  color: var(--text-2);
+}
+.skipped .latency-bar > span {
+  opacity: 0.4;
 }
 .chaos-controls {
   display: flex;

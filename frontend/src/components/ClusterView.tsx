@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "react";
+import { FormEvent, useContext, useEffect, useState } from "react";
 import { ApiError, ClusterStatus, FaultMode, NodeStatus, RepairSummary, api } from "../lib/api";
 import { clockTime, formatCount, formatMs, shardSlot, timeAgo } from "../lib/format";
 import { FeedEvent } from "../hooks/useClusterEvents";
@@ -66,6 +66,20 @@ const FAULT_LABEL: Record<FaultMode, string> = { none: "", down: "Unresponsive (
 function ShardCard({ node, chaosEnabled, onError }: { node: NodeStatus; chaosEnabled: boolean; onError: (m: string) => void }) {
   const [busy, setBusy] = useState<FaultMode | null>(null);
   const [latency, setLatency] = useState(2000);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+
+  async function remove() {
+    setRemoving(true);
+    try {
+      await api.removeNode(node.shard_id);
+    } catch (e) {
+      onError(e instanceof ApiError ? e.message : String(e));
+    } finally {
+      setRemoving(false);
+      setConfirmRemove(false);
+    }
+  }
 
   async function inject(mode: FaultMode) {
     setBusy(mode);
@@ -78,8 +92,8 @@ function ShardCard({ node, chaosEnabled, onError }: { node: NodeStatus; chaosEna
     }
   }
 
-  const tone = !node.healthy ? "bad" : node.fault.mode === "slow" ? "warn" : "ok";
-  const state = !node.healthy ? "Down" : node.fault.mode === "slow" ? "Slow" : "Healthy";
+  const tone = node.draining || removing ? "warn" : !node.healthy ? "bad" : node.fault.mode === "slow" ? "warn" : "ok";
+  const state = node.draining || removing ? "Draining" : !node.healthy ? "Down" : node.fault.mode === "slow" ? "Slow" : "Healthy";
   return (
     <article className={`shard-card${node.healthy ? "" : " is-down"}`}>
       <header>
@@ -136,6 +150,28 @@ function ShardCard({ node, chaosEnabled, onError }: { node: NodeStatus; chaosEna
           </button>
         </div>
       )}
+      <div className="shard-membership">
+        {confirmRemove ? (
+          <>
+            <span className="small">Move its documents to the other shards and remove it?</span>
+            <button type="button" className="button small danger" disabled={removing} onClick={remove}>
+              {removing ? "Draining…" : "Drain and remove"}
+            </button>
+            <button type="button" className="button small ghost" disabled={removing} onClick={() => setConfirmRemove(false)}>
+              Cancel
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="button small ghost"
+            onClick={() => setConfirmRemove(true)}
+            title="Leave the ring; repair copies this shard's documents to their new owners, then it's unregistered"
+          >
+            <Icon name="trash" size={14} /> Remove
+          </button>
+        )}
+      </div>
     </article>
   );
 }
@@ -148,6 +184,53 @@ function repairText(s: Partial<RepairSummary>): string {
   return parts.length ? parts.join(", ") : "nothing to fix";
 }
 
+function repairScopeText(s: Partial<RepairSummary>): string | null {
+  if (s.scope === "none") return "digests unchanged, nothing listed";
+  if (s.scope === "incremental") return `incremental: ${s.buckets_checked} changed bucket${s.buckets_checked === 1 ? "" : "s"}`;
+  if (s.scope === "full") return "full pass";
+  return null;
+}
+
+/** Registers a new shard at runtime; it joins the ring once reachable and repair moves its share of documents to it. */
+function AddShardForm({ onError }: { onError: (m: string) => void }) {
+  const [shardId, setShardId] = useState("");
+  const [address, setAddress] = useState("localhost:50054");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setResult(null);
+    try {
+      const r = await api.addNode(shardId.trim(), address.trim());
+      setResult(r.healthy ? `${r.shard_id} joined the ring` : `${r.shard_id} registered; it joins the ring once ${r.address} answers`);
+      setShardId("");
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="add-shard" onSubmit={submit} aria-label="Add a shard">
+      <label className="inline-field">
+        <span>Shard id</span>
+        <input value={shardId} onChange={(e) => setShardId(e.target.value)} placeholder="shard_3" required pattern="[A-Za-z0-9_.\-]+" />
+      </label>
+      <label className="inline-field">
+        <span>Address</span>
+        <input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="host:port" required />
+      </label>
+      <button type="submit" className="button small secondary" disabled={busy || !shardId.trim()}>
+        <Icon name="plus" size={14} /> {busy ? "Adding…" : "Add shard"}
+      </button>
+      {result && <span className="muted small">{result}</span>}
+    </form>
+  );
+}
+
 const EVENT_META: Record<FeedEvent["type"], { icon: IconName; tone: "ok" | "warn" | "bad" | "info" | "neutral" }> = {
   node_down: { icon: "down", tone: "bad" },
   node_up: { icon: "up", tone: "ok" },
@@ -155,6 +238,9 @@ const EVENT_META: Record<FeedEvent["type"], { icon: IconName; tone: "ok" | "warn
   document_ingested: { icon: "plus", tone: "neutral" },
   document_deleted: { icon: "trash", tone: "neutral" },
   fault_injected: { icon: "bolt", tone: "warn" },
+  node_added: { icon: "plus", tone: "info" },
+  node_removed: { icon: "trash", tone: "neutral" },
+  leader_changed: { icon: "key", tone: "info" },
 };
 
 export function describeEvent(e: FeedEvent): string {
@@ -165,7 +251,13 @@ export function describeEvent(e: FeedEvent): string {
     case "node_up":
       return `${d.shard_id} is back in the ring`;
     case "repair_completed":
-      return `Repair ${repairText(d)} across ${d.documents_seen} docs in ${formatMs(d.duration_ms)}${d.errors?.length ? ` (${d.errors.length} errors)` : ""}`;
+      return `Repair ${repairText(d)} across ${d.documents_seen} docs${d.scope === "incremental" ? ` (${d.buckets_checked} changed buckets)` : ""} in ${formatMs(d.duration_ms)}${d.errors?.length ? ` (${d.errors.length} errors)` : ""}`;
+    case "node_added":
+      return `${d.shard_id} was added at ${d.address}`;
+    case "node_removed":
+      return `${d.shard_id} was drained and removed`;
+    case "leader_changed":
+      return d.leader ? `This coordinator now runs repair (${d.coordinator_id})` : `This coordinator handed repair to another one`;
     case "document_ingested": {
       const failed = Object.keys(d.failed_shards ?? {});
       return `Ingested ${d.doc_id} (${d.chunks} chunk${d.chunks === 1 ? "" : "s"}) → ${(d.target_shards ?? []).join(", ")}${failed.length ? `, failed on ${failed.join(", ")}` : ""}`;
@@ -254,12 +346,29 @@ export function ClusterView({ status, events }: { status: ClusterStatus | null; 
         <div className="stat">
           <span className="stat-label">Replication factor</span>
           <span className="stat-value">{status.replication_factor}</span>
+          {status.write_quorum !== undefined && <span className="stat-help">write quorum {status.write_quorum}</span>}
         </div>
         <div className="stat">
           <span className="stat-label">Last repair</span>
           <span className="stat-value small">{last.finished_at ? repairText(last) : "not run yet"}</span>
-          {last.finished_at && <span className="stat-help">{timeAgo(last.finished_at)}</span>}
+          {last.finished_at && (
+            <span className="stat-help">
+              {timeAgo(last.finished_at)}
+              {repairScopeText(last) ? ` · ${repairScopeText(last)}` : ""}
+            </span>
+          )}
         </div>
+        {status.coordinator_id && (
+          <div className="stat">
+            <span className="stat-label">Coordinator</span>
+            <span className="stat-value small mono" title={status.coordinator_id}>
+              {status.coordinator_id.length > 22 ? `${status.coordinator_id.slice(0, 21)}…` : status.coordinator_id}
+            </span>
+            <span className="stat-help">
+              {status.repair_leader ? "repair leader" : "follower"} · state in {status.state_backend ?? "memory"}
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="cluster-grid">
@@ -285,6 +394,7 @@ export function ClusterView({ status, events }: { status: ClusterStatus | null; 
               <ShardCard key={n.shard_id} node={n} chaosEnabled={status.chaos_enabled} onError={setError} />
             ))}
           </div>
+          <AddShardForm onError={setError} />
           {last.errors && last.errors.length > 0 && (
             <details className="repair-errors">
               <summary>

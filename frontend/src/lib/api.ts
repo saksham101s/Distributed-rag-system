@@ -9,6 +9,8 @@ export interface NodeStatus {
   shard_id: string;
   address: string;
   healthy: boolean;
+  /** Leaving the cluster: out of the ring while repair moves its documents away. */
+  draining?: boolean;
   vector_count: number;
   ring_share_pct: number;
   fault: { mode: FaultMode; latency_ms: number };
@@ -23,6 +25,9 @@ export interface RepairSummary {
   shards: string[];
   duration_ms: number;
   finished_at: number;
+  /** "full" lists every document; "incremental" only digest buckets that changed; "none" = nothing changed. */
+  scope?: "full" | "incremental" | "none";
+  buckets_checked?: number;
 }
 
 export interface ClusterStatus {
@@ -33,6 +38,11 @@ export interface ClusterStatus {
   nodes: NodeStatus[];
   last_repair: Partial<RepairSummary>;
   chaos_enabled: boolean;
+  write_quorum?: number;
+  state_backend?: "redis" | "memory";
+  coordinator_id?: string;
+  /** True on the coordinator that holds the repair lease (always true without Redis). */
+  repair_leader?: boolean;
 }
 
 export interface Source {
@@ -51,7 +61,8 @@ export interface Source {
 }
 
 export interface ShardMetric {
-  status: "success" | "failed";
+  /** "skipped": slow shard dropped because the other shards already covered all its data. */
+  status: "success" | "failed" | "skipped";
   latency_ms: number;
   items_retrieved: number;
   error?: string;
@@ -66,6 +77,10 @@ export interface Telemetry {
   candidates_retrieved: number;
   unique_results: number;
   retrieval_mode?: "vector" | "hybrid";
+  reranked?: boolean;
+  rerank_latency_ms?: number;
+  /** Slow shards whose results weren't waited for (their data was covered by replicas). */
+  stragglers_skipped?: string[];
   degraded: boolean;
   errors: string[];
   shard_metrics: Record<string, ShardMetric>;
@@ -154,6 +169,13 @@ export const api = {
     if (replicationFactor) form.append("replication_factor", String(replicationFactor));
     return request<IngestResult>("/api/v1/documents/upload", { method: "POST", body: form });
   },
+  addNode: (shardId: string, address: string) =>
+    request<{ shard_id: string; address: string; healthy: boolean }>("/api/v1/cluster/nodes", json({ shard_id: shardId, address })),
+  removeNode: (shardId: string) =>
+    request<{ shard_id: string; removed: boolean; repair: RepairSummary }>(
+      `/api/v1/cluster/nodes/${encodeURIComponent(shardId)}`,
+      { method: "DELETE" },
+    ),
   setFault: (shardId: string, mode: FaultMode, latencyMs = 0) =>
     request<{ mode: FaultMode }>(`/api/v1/chaos/shards/${encodeURIComponent(shardId)}`, json({ mode, latency_ms: latencyMs })),
 };
@@ -202,10 +224,25 @@ export interface StreamHandlers {
 }
 
 /** POSTs a query to /query/stream and dispatches its SSE events. EventSource can't POST, so this reads the body stream. */
-export async function streamQuery(query: string, topK: number, handlers: StreamHandlers, signal: AbortSignal) {
+export type RetrievalMode = "vector" | "hybrid";
+
+export interface QueryOptions {
+  /** Omitted = the coordinator's RETRIEVAL_MODE. */
+  mode?: RetrievalMode;
+  /** Omitted = re-rank whenever the coordinator has RERANK_MODEL set. */
+  rerank?: boolean;
+}
+
+export async function streamQuery(
+  query: string,
+  topK: number,
+  handlers: StreamHandlers,
+  signal: AbortSignal,
+  options: QueryOptions = {},
+) {
   let res: Response;
   try {
-    const init = json({ query, top_k: topK });
+    const init = json({ query, top_k: topK, ...options });
     res = await fetch(`${API_BASE}/api/v1/query/stream`, { ...init, headers: { ...init.headers, ...authHeaders() }, signal });
   } catch (e) {
     if (signal.aborted) return;

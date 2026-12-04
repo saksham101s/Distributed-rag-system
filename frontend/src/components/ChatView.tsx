@@ -1,5 +1,5 @@
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
-import { streamQuery } from "../lib/api";
+import { RetrievalMode, streamQuery } from "../lib/api";
 import { Turn, loadTurns, saveTurns } from "../lib/chatHistory";
 import { AnswerText, SourceCard, TelemetryStrip, citedSources } from "./AnswerParts";
 import { Icon } from "./Icon";
@@ -15,6 +15,7 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
   const [turns, setTurns] = useState<Turn[]>(loadTurns);
   const [draft, setDraft] = useState("");
   const [topK, setTopK] = useState(5);
+  const [mode, setMode] = useState<RetrievalMode>("hybrid");
   const [highlight, setHighlight] = useState<{ turn: number; source: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const nextId = useRef(turns.reduce((m, t) => Math.max(m, t.id), 0) + 1);
@@ -64,6 +65,7 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
         onError: (message) => update(id, () => ({ phase: "error", error: message })),
       },
       controller.signal,
+      { mode },
     );
     if (controller.signal.aborted) update(id, (t) => (t.phase === "done" ? {} : { phase: "stopped" }));
   }
@@ -186,6 +188,17 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
           rows={2}
         />
         <div className="composer-actions">
+          <label className="inline-field">
+            <span>Search</span>
+            <select
+              value={mode}
+              onChange={(e) => setMode(e.target.value as RetrievalMode)}
+              title="Hybrid = vector + BM25 keyword search fused by rank; Vector = embeddings only"
+            >
+              <option value="hybrid">Hybrid</option>
+              <option value="vector">Vector</option>
+            </select>
+          </label>
           <label className="inline-field">
             <span>Top-k</span>
             <select value={topK} onChange={(e) => setTopK(Number(e.target.value))}>

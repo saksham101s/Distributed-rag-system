@@ -7,7 +7,10 @@ export type FeedEventType =
   | "repair_completed"
   | "document_ingested"
   | "document_deleted"
-  | "fault_injected";
+  | "fault_injected"
+  | "node_added"
+  | "node_removed"
+  | "leader_changed";
 
 export interface FeedEvent {
   id: number;
@@ -23,10 +26,13 @@ const FEED_TYPES: FeedEventType[] = [
   "document_ingested",
   "document_deleted",
   "fault_injected",
+  "node_added",
+  "node_removed",
+  "leader_changed",
 ];
 
 // Events that can change the document catalog, so views showing it should refetch
-const CATALOG_EVENTS = new Set<FeedEventType>(["document_ingested", "document_deleted", "repair_completed", "fault_injected", "node_up", "node_down"]);
+const CATALOG_EVENTS = new Set<FeedEventType>(["document_ingested", "document_deleted", "repair_completed", "fault_injected", "node_up", "node_down", "node_removed"]);
 
 export interface ClusterFeed {
   status: ClusterStatus | null;
