@@ -1,7 +1,7 @@
 # Architecture — Distributed RAG System
 
 > Source of truth for *how the code works today*. Keep it in sync with the code.
-> Last verified against code: 2026-11-28 (branch `phase-b-robustness`, on top of `8a67a87`; adds shard snapshots, persisted tombstones + node registry, write quorum, runtime add/drain of shards).
+> Last verified against code: 2026-12-04 (branch `phase-c-retrieval`, on top of Phase B `15ad88d`; adds the `evaluation/` retrieval benchmark).
 
 ## 1. What it is
 
@@ -68,6 +68,12 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `tests/integration/test_robustness.py` | Full-cluster restart from snapshots (repair has nothing to do), tombstone surviving a coordinator restart, write quorum (502 / 503 / clamp), runtime add + drain of a shard. |
 | `tests/integration/test_repair.py` | 3 in-process shards + `CoordinatorState`: upsert, query dedup, repair after crash/restart, no resurrection of deleted docs. |
 | `tests/chaos/chaos_test.py` | Script (not pytest): 3 shard subprocesses (ports 50151-3), ingest via `CoordinatorState.ingest`, SIGKILL shard_1 during a 50-query burst, repair, restart, repair, assert placement == ring. |
+| `evaluation/datasets.py` | `Dataset` (corpus, queries, qrels, optional `query_kinds`), `load_dataset(name)`: built-in `mini`, a BEIR name (`scifact`, `nfcorpus`, …; downloaded and unzipped to `data/beir/`, gitignored) or a BEIR folder path. Title + text are joined as the document text. |
+| `evaluation/metrics.py` | Doc-level `recall_at_k`, `mrr_at_k`, `ndcg_at_k` (graded, log2), `evaluate(run, qrels, ks, query_ids)`. |
+| `evaluation/run_eval.py` | `python -m evaluation.run_eval --dataset mini\|scifact [--mode vector] [--shards 3] [--replication-factor 2] [--candidates 50]`. `EvalCluster` starts N in-process gRPC shards + a `CoordinatorState` (no Redis, mock LLM); ingests via `CoordinatorState.ingest`; each query goes through `execute_scatter_gather(top_k=candidates)` and the chunk ranking collapses to a doc ranking (best chunk wins). Prints a markdown table (overall + per `kind`) and saves `evaluation/results/{dataset}-{mode}.json` (metrics, latency p50/p95, top-10 run). |
+| `evaluation/data/mini/` | Handwritten BEIR-format set: 22 fictional engineering docs (postmortems, runbooks, ADRs, policies, look-alike pairs), 46 queries tagged `keyword` / `paraphrase`, `qrels.tsv`. |
+| `evaluation/results/` | Committed baseline results (see MEMORY "Retrieval baselines"). |
+| `tests/unit/test_eval_metrics.py`, `tests/integration/test_retrieval_quality.py` | Metric math + mini dataset consistency; quality floor on the mini benchmark (recall@5 ≥ 0.90, MRR@10 ≥ 0.85). |
 | `tests/load/locustfile.py` | Locust: 4:1 query:ingest against the coordinator. |
 | `scripts/seed_documents.py` | POSTs 4 sample docs to a running coordinator. |
 | `scripts/generate_pdf_guide.py` | `[input.md] [output.html]`, default `docs/ARCHITECTURE.md` → `SYSTEM_ARCHITECTURE_GUIDE.html` (printable). |
@@ -225,6 +231,7 @@ python scripts/seed_documents.py
 (cd frontend && npm install && npm run dev)                          # UI on :5173 (or `npm run build`, then the coordinator serves it on :8000)
 python -m pytest -v                                                   # unit + integration (pytest.ini)
 python tests/chaos/chaos_test.py
+python -m evaluation.run_eval --dataset mini            # retrieval benchmark (scifact: ~10 min on CPU, downloads ~3 MB)
 locust -f tests/load/locustfile.py --host=http://localhost:8000
 docker compose up --build
 ```

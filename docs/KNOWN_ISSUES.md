@@ -31,6 +31,8 @@
 38. **Chaos `down` is simulated at the RPC layer**: the shard process and TCP connection stay up. A real crash is covered by the chaos script.
 39. **Upload limits**: no OCR for scanned PDFs (they return 422), the whole file is read into memory (capped by `MAX_UPLOAD_MB`), and there's no `.docx`/HTML support.
 40. **Event history is in coordinator memory** (last 50 events) and is lost when the coordinator restarts (see 28).
+51. **Benchmark ingest is slow**: SciFact (5,183 docs → 19,470 chunks) takes ~7 min to ingest on CPU, using ~6x more CPU time than wall time. Each ingest embeds one doc in its own thread (4 at a time) and torch threads oversubscribe the cores. Batch embedding across docs would fix it; the coordinator's per-doc ingest path has the same shape.
+52. **The mini benchmark is near its ceiling** (recall@10 = 1.0, recall@1 = 0.89 with plain vectors), so it works as a regression gate but can't show improvements; use SciFact (or another BEIR set) for that.
 45. **No browser end-to-end tests in the repo or CI**: the Playwright flows Claude ran (sign in, ask, reload, mobile panel, chaos) live in its scratchpad only, and there is no CI workflow at all.
 
 ## Resolved (2026-11-28, Phase B)
