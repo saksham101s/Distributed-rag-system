@@ -71,7 +71,7 @@ Views: chat with streamed answers and source cards (shard badges, scores), docum
 live cluster topology (ring view, node health, vector counts, repair activity), and per-query telemetry (per-shard latency, degraded flag).
 
 ## Retrieval results (2026-12-04; full tables: `python -m evaluation.summarize`, raw JSON in `evaluation/results/`)
-SciFact nDCG@10: vector 0.675 → hybrid (sentence chunks) 0.694 → vector + re-rank 0.713; HNSW = flat quality (0.693).
+SciFact nDCG@10: vector 0.675 → hybrid (sentence chunks) 0.694 → vector + re-rank 0.713; HNSW = flat quality (0.693). Re-run after the known-gaps pass: identical quality; hybrid p50 14-28 ms (was ~65), re-rank ~0.8 s.
 ANN 200k: flat p50 13.1 ms vs HNSW ef64 0.13 ms, recall 1.000.
 
 ### Original baselines (vector only, all-MiniLM-L6-v2, 500/50 char chunks, 3 shards rf=2, 50 chunk candidates)

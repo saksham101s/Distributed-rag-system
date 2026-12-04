@@ -76,18 +76,20 @@ All numbers come from `python -m evaluation.run_eval` (the real coordinator and 
 
 ### Retrieval quality: BEIR SciFact (5,183 docs, 300 queries)
 
-| retrieval | chunking | Recall@10 | MRR@10 | nDCG@10 |
-|---|---|---|---|---|
-| vector (MiniLM-L6) | fixed 500/50 | 0.815 | 0.633 | 0.675 |
-| hybrid (vector + BM25, RRF) | fixed | 0.810 | 0.647 | 0.679 |
-| hybrid | **sentence-aware** | 0.830 | 0.658 | 0.694 |
-| vector + cross-encoder re-rank | fixed | 0.836 | **0.679** | **0.713** |
-| hybrid + re-rank | fixed | **0.841** | **0.679** | 0.712 |
-| hybrid, **HNSW** index | sentence | 0.830 | 0.657 | 0.693 |
+| retrieval | chunking | Recall@10 | MRR@10 | nDCG@10 | p50 retrieval |
+|---|---|---|---|---|---|
+| vector (MiniLM-L6) | fixed 500/50 | 0.815 | 0.633 | 0.675 | 11 ms |
+| hybrid (vector + BM25, RRF) | fixed | 0.810 | 0.647 | 0.679 | 14 ms |
+| hybrid | **sentence-aware** | 0.830 | 0.658 | 0.694 | 28 ms |
+| vector + cross-encoder re-rank | fixed | 0.836 | **0.679** | **0.713** | 845 ms |
+| hybrid + re-rank | fixed | **0.841** | **0.679** | 0.712 | 868 ms |
+| hybrid, **HNSW** index | sentence | 0.830 | 0.657 | 0.693 | 19 ms |
 
 - The vector baseline (0.675) is in line with the published MiniLM-L6 SciFact score (about 0.645), which suggests the benchmark harness is measuring correctly.
 - Hybrid helps most with sentence-aware chunking (+0.015 nDCG). The cross-encoder is the largest single gain (+0.038), at
-  roughly 0.85 s per query on CPU for 30 candidates, so it's opt-in (`RERANK_MODEL`).
+  roughly 0.8 s per query on CPU in this harness, so it's opt-in (`RERANK_MODEL`).
+- Hybrid used to cost ~65 ms p50. Profiling showed BM25 itself took under 1 ms; the time went to FAISS's OpenMP thread
+  pool spinning against the gRPC and BM25 threads. `FAISS_THREADS=1` (plus a vectorized BM25) brought it to 14-28 ms.
 - HNSW gives the same quality as exact search on this corpus.
 - A handwritten 22-doc / 46-query set (`evaluation/data/mini`, split into `keyword` and `paraphrase` questions) runs in CI as a
   regression gate. Hybrid + re-rank reaches nDCG@10 1.000 on it.
@@ -105,6 +107,8 @@ real-data check. HNSW deletes are soft and the graph is compacted at 20% dead en
 
 ### Fault tolerance
 
+- Every acked write is fsynced to the shard's write-ahead log before it's applied. The chaos test SIGKILLs a shard right
+  after an acked write, with no snapshot taken, and the document is there after restart.
 - `tests/chaos/chaos_test.py`: SIGKILL one of 3 shard processes during a 55-query burst. All 55 are answered (from
   replicas), repair re-creates the missing copies, and after the restart repair trims them so placement matches the ring.
 - Tail-tolerant reads: with one shard slowed by 1 s, scatter latency stays under 500 ms and every document is still found
@@ -130,6 +134,8 @@ python scripts/seed_documents.py                   # a few sample documents
 Or run everything in containers: `docker compose up --build`. This starts the coordinator (UI on **:8000**), 3 shards with volumes, Redis, Prometheus
 (:9090), **Grafana** (:3000, dashboard provisioned) and **Jaeger** (:16686, a trace per query that spans the coordinator and
 every shard).
+`docker compose --profile ha up --build` adds a second coordinator and an nginx load balancer on **:8080**; CI starts this
+stack and runs `scripts/compose_smoke.py` against it.
 
 To use a real LLM, set `LLM_PROVIDER=claude` with `ANTHROPIC_API_KEY`, or `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`. Without
 either, a mock answers from the top sources (with citations), so the whole UI works offline.
@@ -139,7 +145,7 @@ either, a mock answers from the top sources (with citations), so the whole UI wo
 - **Ask**: answers stream token by token. Citation chips jump to their source card, and cited sources are marked. Source cards show
   the shard that served each chunk, its replicas, and whether it was a keyword match. Per-query telemetry shows per-shard
   latency, skipped stragglers, retrieval mode and re-ranking. Hybrid and vector search can be switched per question.
-- **Documents**: upload `.txt`/`.md`/`.pdf`, or paste text. The catalog shows each document's version, chunks, replica placement and replication health.
+- **Documents**: upload `.txt`/`.md`/`.pdf`/`.docx`/`.html`, or paste text. The catalog shows each document's version, chunks, replica placement and replication health.
 - **Cluster**: hash-ring share, shard health and vector counts, live event feed (SSE), coordinator / repair-leader status,
   last repair scope, **add a shard** or **drain and remove** one, run repair, and, with `CHAOS_ENABLED`, take a shard
   down, slow it, or wipe it and watch failover and repair happen.
@@ -155,7 +161,8 @@ either, a mock answers from the top sources (with citations), so the whole UI wo
 | `INDEX_TYPE` | `flat` | or `hnsw` (shards; snapshots convert on load) |
 | `STRAGGLER_GRACE_MS` | `50` | how long to wait for stragglers once replicas cover the ring (negative = always wait) |
 | `SNAPSHOT_DIR` | _(off)_ | shard snapshot directory |
-| `API_KEY`, `CORS_ORIGINS`, `RATE_LIMIT_PER_MINUTE`, `MAX_REQUEST_MB` | off / same-origin / off / 2 | API hardening |
+| `API_KEYS` (`key:reader,key2:admin`), `CORS_ORIGINS`, `RATE_LIMIT_PER_MINUTE`, `MAX_REQUEST_MB` | off / same-origin / off / 2 | API hardening (roles, shared rate limit) |
+| `WAL_ENABLED` / `WAL_FSYNC` | `true` / `true` | shard write-ahead log (needs `SNAPSHOT_DIR`) |
 | `TRACING_EXPORTER` | `none` | `console` or `otlp` (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 
 Every setting is listed in [`docs/ARCHITECTURE.md` §6](docs/ARCHITECTURE.md#6-config--observability).
@@ -166,13 +173,14 @@ Every setting is listed in [`docs/ARCHITECTURE.md` §6](docs/ARCHITECTURE.md#6-c
 
 | Method & path | |
 |---|---|
-| `POST /api/v1/documents/ingest` · `POST /api/v1/documents/upload` | Ingest text or a file (`replication_factor`, `write_quorum`) |
+| `POST /api/v1/documents/ingest` · `…/ingest/batch` · `…/upload` | Ingest text, up to 100 docs, or a file (`replication_factor`, `write_quorum`) |
 | `GET /api/v1/documents` · `GET/DELETE /api/v1/documents/{id}` | Catalog with replica placement; chunks; delete everywhere |
 | `POST /api/v1/query` · `POST /api/v1/query/stream` | Answer, sources, `citations` and per-shard telemetry (stream: SSE `retrieval` → `token`… → `done`) |
 | `GET /api/v1/cluster/status` · `GET /api/v1/cluster/events` | Topology, health, leader, last repair; live SSE event feed |
 | `POST /api/v1/cluster/nodes` · `DELETE /api/v1/cluster/nodes/{id}` | Add a shard at runtime; drain and remove one |
 | `POST /api/v1/cluster/repair` | Run a repair pass now |
-| `POST /api/v1/chaos/shards/{id}` | Dev-only fault injection: `down`, `slow`, `wipe`, `none` |
+| `POST /api/v1/chaos/shards/{id}` | Dev-only fault injection: `down` (closes the shard's port), `slow`, `wipe`, `none` |
+| `POST /api/v1/auth/stream-token` · `GET /healthz` | Short-lived token for the event stream; load-balancer health |
 
 ```bash
 curl -N -X POST localhost:8000/api/v1/query/stream -H 'content-type: application/json' \
@@ -184,16 +192,17 @@ curl -N -X POST localhost:8000/api/v1/query/stream -H 'content-type: application
 ## Tests and benchmarks
 
 ```bash
-python -m pytest tests/unit tests/integration          # 85 tests: ring, stores, repair, quorum, snapshots, multi-coordinator, API
-python tests/chaos/chaos_test.py                        # real shard processes, SIGKILL during queries
+python -m pytest tests/unit tests/integration          # 107 tests: ring, stores, WAL, repair, quorum, multi-coordinator, auth, API
+python tests/chaos/chaos_test.py                        # real shard processes: SIGKILL during queries, crash after ack
 (cd frontend && npm test)                               # 21 component tests (vitest + Testing Library)
+(cd frontend && npm run build && npx playwright test)    # browser e2e against a real cluster (PYTHON=path/to/venv/python)
 python -m evaluation.run_eval --dataset scifact --mode hybrid-rerank   # downloads SciFact on first run
 python -m evaluation.ann_benchmark --size 200000
 locust -f tests/load/locustfile.py --host=http://localhost:8000
 ```
 
-CI (GitHub Actions) runs the Python suite, the chaos test, the mini benchmark (posted to the job summary), the frontend
-typecheck, tests and build, and builds both Docker images.
+CI (GitHub Actions) runs the Python suite, the chaos test, the mini benchmark (posted to the job summary), Playwright in
+Chromium, the frontend typecheck/tests/build, and brings up the full compose stack (2 coordinators + LB) for a smoke test.
 
 ---
 
@@ -201,8 +210,10 @@ typecheck, tests and build, and builds both Docker images.
 
 - **AP over CP for reads.** A semantic query can't be routed by key, so it's broadcast. Replicas make any single shard
   optional, versions let the merge discard stale copies, and degraded answers are never cached.
-- **Last-writer-wins by coordinator version.** Simple and safe with one coordinator; versions are strictly increasing per
-  coordinator. With several coordinators, ordering depends on their clocks being in sync (documented limitation).
+- **Last-writer-wins by a shared version counter.** Versions come from a Redis WATCH/MULTI counter (max of wall clock and
+  last + 1), so every coordinator agrees on the order without trusting clocks. (Lua was avoided: its numbers are doubles.)
+- **WAL instead of shorter snapshot intervals.** A CRC-framed log fsynced per write makes acks durable; snapshots just
+  bound replay time and rotate the log.
 - **Rank fusion, not score fusion.** BM25 scores depend on each shard's local term statistics and aren't comparable across
   shards or with cosine similarity; RRF only uses ranks.
 - **Digests instead of full listings.** XOR digests per hash bucket are order-independent and cheap to compute. The
@@ -213,6 +224,5 @@ typecheck, tests and build, and builds both Docker images.
 - **Leader lease instead of consensus.** Only background repair needs a single owner, and repair is idempotent, so a Redis
   lease (`SET NX PX`) is enough. A brief overlap of two leaders is harmless.
 
-Known gaps and their severity are tracked in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md). The main ones: no WAL (a
-shard can lose up to one snapshot interval of writes that only it acknowledged), cross-coordinator clock skew, BM25 scoring
-in pure Python, and exact search by default.
+Known limits are tracked in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md): no OCR for scanned PDFs, full-rewrite
+snapshots, CPU-bound embedding and re-ranking, per-shard BM25 statistics, and per-coordinator views of shard health.

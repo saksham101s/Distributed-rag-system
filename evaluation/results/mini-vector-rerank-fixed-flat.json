@@ -37,8 +37,8 @@
   "ingest_seconds": 0.04,
   "embedding_cache": true,
   "retrieval_latency_ms": {
-    "p50": 427.06,
-    "p95": 553.49
+    "p50": 419.79,
+    "p95": 708.49
   },
   "run": {
     "q01": [

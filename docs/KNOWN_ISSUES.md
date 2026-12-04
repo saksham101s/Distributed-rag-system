@@ -17,7 +17,7 @@ deliberate limits of a demo-scale system, each with the reason it's not done:
     (model calls serialized, LRU cache for repeated text); a GPU or an ONNX/quantized model is the next step.
 54. **BM25 statistics are per shard**: each shard scores keywords with its own document frequencies. RRF only uses ranks, so it
     works well in practice (SciFact: hybrid ≥ vector), but it isn't identical to one global BM25 index.
-56. **Cross-encoder re-ranking costs ~0.3 s/query on CPU** (20 candidates; int8 dynamic quantization measured only 12% faster
+56. **Cross-encoder re-ranking costs 0.3-0.8 s/query on CPU** (0.3 s for 20 candidates in isolation, ~0.8 s p50 in the SciFact harness; int8 dynamic quantization measured only 12% faster
     with slightly different scores, so not adopted). It stays opt-in (`RERANK_MODEL`).
 58. **Each coordinator has its own view of shard health**: two coordinators can disagree for up to a heartbeat (2 s) about a
     shard that just failed. Harmless for reads (both broadcast) and writes (version-checked); a shared membership service

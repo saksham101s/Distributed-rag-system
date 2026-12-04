@@ -17,11 +17,11 @@
     "queries": 300
   },
   "by_kind": {},
-  "ingest_seconds": 10.62,
+  "ingest_seconds": 26.05,
   "embedding_cache": true,
   "retrieval_latency_ms": {
-    "p50": 831.28,
-    "p95": 1173.89
+    "p50": 762.09,
+    "p95": 1003.4
   },
   "run": {
     "1": [
