@@ -167,7 +167,7 @@ async def run_chaos_test():
         # 8. --- DURABILITY: SIGKILL A SHARD RIGHT AFTER AN ACKED WRITE (no snapshot yet) ---
         # A standalone shard with a data dir and a snapshot interval far longer than the test: only the WAL can save it
         data_dir = tempfile.mkdtemp(prefix="chaos-wal-")
-        durable_env = {**env, "SNAPSHOT_INTERVAL_SECONDS": "3600"}
+        durable_env = {**env, "SNAPSHOT_INTERVAL_SECONDS": "3600", "CHAOS_ENABLED": "true"}
         cmd_d = [python_exe, shard_script, "--shard-id", "shard_d", "--port", str(DURABLE_PORT), "--snapshot-dir", data_dir]
 
         async def start_durable():
@@ -198,6 +198,30 @@ async def run_chaos_test():
         await channel.close()
         assert [d.doc_id for d in listing.documents] == [test_docs[0][0]], f"lost the acked write: {listing.documents}"
         logger.info("✅ SUCCESS: the acked write survived SIGKILL (replayed from the write-ahead log, no repair).")
+
+        # 9. --- CHAOS "down" CLOSES THE REAL LISTENER (connection refused, like a crash), "none" reopens it ---
+        import socket
+        from shared.config import config as shared_config
+        shared_config.CHAOS_ENABLED = True
+        await coord.register_node("shard_d", "127.0.0.1", DURABLE_PORT)
+
+        def port_open(port: int) -> bool:
+            with socket.socket() as sock:
+                sock.settimeout(0.5)
+                return sock.connect_ex(("127.0.0.1", port)) == 0
+
+        await coord.set_fault("shard_d", "down")
+        await asyncio.sleep(0.3)
+        assert not port_open(DURABLE_PORT), "the main listener should refuse connections while down"
+        assert not coord.nodes["shard_d"]["healthy"]
+        await coord.set_fault("shard_d", "none")
+        for _ in range(20):
+            await coord.check_node_health()
+            if coord.nodes["shard_d"]["healthy"]:
+                break
+            await asyncio.sleep(0.25)
+        assert port_open(DURABLE_PORT) and coord.nodes["shard_d"]["healthy"]
+        logger.info("✅ SUCCESS: chaos 'down' closed the shard's real listener and 'none' brought it back.")
         shutil.rmtree(data_dir, ignore_errors=True)
 
     finally:

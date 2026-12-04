@@ -239,6 +239,8 @@ class CoordinatorState:
         """Closes every gRPC channel."""
         for info in self.nodes.values():
             await info["channel"].close()
+            if "control_channel" in info:
+                await info["control_channel"].close()
 
     async def get_active_stubs(self) -> Dict[str, vector_service_pb2_grpc.VectorStoreServiceStub]:
         """Returns dictionary of healthy shard stubs."""
@@ -767,26 +769,45 @@ class CoordinatorState:
         entry["served_by"] = source
         return entry
 
+    def _control_stub(self, info: Dict[str, Any]):
+        """Stub for the shard's chaos control port (port + CHAOS_CONTROL_PORT_OFFSET), created on first use."""
+        if config.CHAOS_CONTROL_PORT_OFFSET <= 0:
+            return None
+        if "control_stub" not in info:
+            address = f"{info['host']}:{info['port'] + config.CHAOS_CONTROL_PORT_OFFSET}"
+            info["control_channel"] = grpc.aio.insecure_channel(address)
+            info["control_stub"] = vector_service_pb2_grpc.VectorStoreServiceStub(info["control_channel"])
+        return info["control_stub"]
+
     async def set_fault(self, shard_id: str, mode: str, latency_ms: int = 0) -> Dict[str, Any]:
         """Dev-only: injects a fault on one shard (down / slow / wipe / none) and lets heartbeat + repair react."""
         info = self.nodes.get(shard_id)
         if info is None:
             raise HTTPException(status_code=404, detail=f"Unknown shard '{shard_id}'")
-        try:
-            resp = await asyncio.wait_for(
-                info["stub"].SetFault(vector_service_pb2.FaultRequest(mode=mode, latency_ms=latency_ms)),
-                timeout=WRITE_TIMEOUT_SECONDS,
-            )
-        except grpc.aio.AioRpcError as e:
-            raise HTTPException(status_code=502, detail=f"{shard_id}: {e.details()}")
-        except asyncio.TimeoutError:
-            raise HTTPException(status_code=504, detail=f"{shard_id}: SetFault timed out")
+        request = vector_service_pb2.FaultRequest(mode=mode, latency_ms=latency_ms)
+        resp = None
+        control = self._control_stub(info)
+        if control is not None:
+            # The shard's chaos control port stays up while "down" has closed its main listener
+            try:
+                resp = await asyncio.wait_for(control.SetFault(request), timeout=2.0)
+            except (grpc.aio.AioRpcError, asyncio.TimeoutError):
+                resp = None  # no control port (e.g. in-process test shards): use the main one
+        if resp is None:
+            try:
+                resp = await asyncio.wait_for(info["stub"].SetFault(request), timeout=WRITE_TIMEOUT_SECONDS)
+            except grpc.aio.AioRpcError as e:
+                raise HTTPException(status_code=502, detail=f"{shard_id}: {e.details()}")
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail=f"{shard_id}: SetFault timed out")
 
         self.faults[shard_id] = {"mode": resp.mode, "latency_ms": resp.latency_ms}
         result = {"shard_id": shard_id, "requested": mode, "mode": resp.mode,
                   "latency_ms": resp.latency_ms, "vector_count": resp.vector_count}
         self.events.publish("fault_injected", result)
         # Down/up shows up at the next heartbeat; a wipe keeps the shard healthy, so ask for repair directly
+        if mode == "none":
+            await asyncio.sleep(0.3)  # the shard reopens its listener just after replying
         await self.check_node_health()
         if mode == "wipe":
             self.repair_requested.set()

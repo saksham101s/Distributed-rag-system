@@ -11,7 +11,7 @@ import argparse
 import asyncio
 import signal
 import threading
-from typing import Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 
 import grpc
 import numpy as np
@@ -46,6 +46,8 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
         self._write_lock = threading.Lock()
         self.wal: Optional[WriteAheadLog] = None
         self.last_write_at: Optional[float] = None
+        # Set by serve() when chaos is on: closes / reopens the shard's real gRPC listener for the "down" fault
+        self.listener_control: Optional[Callable[[bool], Awaitable[None]]] = None
         if snapshot_path:
             self.load_snapshot()
             if wal_enabled:
@@ -314,8 +316,12 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
             self._write({"op": "clear"})  # logged, so a wipe survives a restart like a real data loss would
             self.start_time = time.time()
         else:
+            previous = self.fault_mode
             self.fault_mode = mode
             self.fault_latency_ms = max(0, request.latency_ms) if mode == "slow" else 0
+            if self.listener_control is not None and (mode == "down") != (previous == "down"):
+                # Close (or reopen) the real listener after this reply is sent
+                asyncio.get_running_loop().call_later(0.05, lambda: asyncio.ensure_future(self.listener_control(mode != "down")))
         logger.warning(f"[{self.shard_id}] CHAOS: fault mode={self.fault_mode} latency_ms={self.fault_latency_ms} (request: {mode})")
         return vector_service_pb2.FaultResponse(
             mode=self.fault_mode, latency_ms=self.fault_latency_ms, vector_count=self.vector_store.count()
@@ -337,19 +343,45 @@ async def _snapshot_loop(servicer: VectorStoreServicer, interval: float):
 
 
 async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DIR):
-    """Starts the gRPC AsyncIO server for the shard node; on SIGINT/SIGTERM drains RPCs and writes a final snapshot."""
+    """Starts the gRPC AsyncIO server for the shard node; on SIGINT/SIGTERM drains RPCs and writes a final snapshot.
+
+    With CHAOS_ENABLED (and CHAOS_CONTROL_PORT_OFFSET > 0) a second listener on port + offset serves the same RPCs,
+    so the "down" fault can stop the main listener for real and SetFault("none") can still bring it back."""
     setup_telemetry(config.TRACING_EXPORTER, service_name=f"rag-{shard_id}")
     instrument_grpc_server()
-    server = grpc.aio.server()
     snapshot_path = os.path.join(snapshot_dir, f"{shard_id}.npz") if snapshot_dir else None
     servicer = VectorStoreServicer(shard_id=shard_id, snapshot_path=snapshot_path)
-    vector_service_pb2_grpc.add_VectorStoreServiceServicer_to_server(servicer, server)
-
     listen_addr = f"0.0.0.0:{port}"
-    server.add_insecure_port(listen_addr)
+
+    async def start_main() -> grpc.aio.Server:
+        s = grpc.aio.server()
+        vector_service_pb2_grpc.add_VectorStoreServiceServicer_to_server(servicer, s)
+        s.add_insecure_port(listen_addr)
+        await s.start()
+        return s
+
+    main = {"server": await start_main()}
     logger.info(f"Starting gRPC Shard Node [{shard_id}] listening on {listen_addr} "
-                f"(snapshots: {snapshot_path or 'disabled'})...")
-    await server.start()
+                f"(snapshots: {snapshot_path or 'disabled'}, WAL: {'on' if servicer.wal else 'off'})...")
+
+    control = None
+    if config.CHAOS_ENABLED and config.CHAOS_CONTROL_PORT_OFFSET > 0:
+        control = grpc.aio.server()
+        vector_service_pb2_grpc.add_VectorStoreServiceServicer_to_server(servicer, control)
+        control.add_insecure_port(f"0.0.0.0:{port + config.CHAOS_CONTROL_PORT_OFFSET}")
+        await control.start()
+
+        async def set_listening(listening: bool):
+            if listening and main["server"] is None:
+                main["server"] = await start_main()
+                logger.warning(f"[{shard_id}] CHAOS: main listener reopened on {listen_addr}")
+            elif not listening and main["server"] is not None:
+                server, main["server"] = main["server"], None
+                await server.stop(0)
+                logger.warning(f"[{shard_id}] CHAOS: main listener closed (connections refused); "
+                               f"control port {port + config.CHAOS_CONTROL_PORT_OFFSET} still up")
+
+        servicer.listener_control = set_listening
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -368,7 +400,9 @@ async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DI
         logger.info(f"Shutting down gRPC Shard Node [{shard_id}]...")
         if snapshot_task:
             snapshot_task.cancel()
-        await server.stop(grace=2.0)
+        for server in (main["server"], control):
+            if server is not None:
+                await server.stop(grace=2.0)
         if snapshot_path:
             await asyncio.to_thread(servicer.save_snapshot)
         if servicer.wal is not None:

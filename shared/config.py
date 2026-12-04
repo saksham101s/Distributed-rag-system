@@ -106,6 +106,9 @@ class SystemConfig(BaseModel):
 
     # Dev-only fault injection endpoints (coordinator) and SetFault RPC (shards). Never enable in production.
     CHAOS_ENABLED: bool = os.getenv("CHAOS_ENABLED", "false").lower() in ("1", "true", "yes")
+    # With chaos on, each shard also listens on port + this offset for SetFault, so "down" can close its real
+    # listener (clients get connection refused, like a crash) and still be recovered. 0 = simulate "down" per RPC.
+    CHAOS_CONTROL_PORT_OFFSET: int = int(os.getenv("CHAOS_CONTROL_PORT_OFFSET", "1000"))
 
     # Optional shared API key. When set, every /api/v1 route needs `Authorization: Bearer <key>` or `X-API-Key: <key>`
     # (or `?api_key=` on GET /cluster/events, since EventSource can't send headers). Empty means no auth (dev default).
