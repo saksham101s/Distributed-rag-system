@@ -8,6 +8,7 @@ logger = logging.getLogger("StateStore")
 
 TOMBSTONES_KEY = "rag:tombstones"   # hash: doc_id -> deletion version (time_ns)
 NODES_KEY = "rag:nodes"             # hash: shard_id -> {"address": "host:port"} | {"removed": true}
+LEADER_KEY = "rag:leader"           # string: id of the coordinator that runs the repair loop (expiring lease)
 
 
 def connect_redis(component: str) -> Optional[Any]:
@@ -62,6 +63,26 @@ class StateStore:
                 self._tombstones.pop(doc_id, None)
         else:
             self.redis_client.hdel(TOMBSTONES_KEY, *doc_ids)
+
+    # Leader lease (several coordinators share one Redis; only the leader runs background repair)
+    def acquire_lease(self, owner: str, ttl_ms: int, key: str = LEADER_KEY) -> bool:
+        """Takes the lease if it's free, or renews it if `owner` already holds it. Always True without Redis
+        (a coordinator without shared state is alone by definition)."""
+        if self.redis_client is None:
+            return True
+        if self.redis_client.set(key, owner, nx=True, px=ttl_ms):
+            return True
+        if self.redis_client.get(key) == owner:
+            self.redis_client.pexpire(key, ttl_ms)
+            return True
+        return False
+
+    def lease_holder(self, key: str = LEADER_KEY) -> Optional[str]:
+        return None if self.redis_client is None else self.redis_client.get(key)
+
+    def release_lease(self, owner: str, key: str = LEADER_KEY):
+        if self.redis_client is not None and self.redis_client.get(key) == owner:
+            self.redis_client.delete(key)
 
     # Node registry overrides on top of SHARD_NODES
     def load_nodes(self) -> Dict[str, Dict[str, Any]]:

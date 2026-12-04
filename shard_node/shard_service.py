@@ -18,6 +18,7 @@ import numpy as np
 
 from proto_gen import vector_service_pb2, vector_service_pb2_grpc
 
+from shared.digest import bucket_digests, bucket_of
 from shared.faiss_store import FAISSVectorStore, SearchResult
 from shared.document_processor import DocumentChunk
 from shared.config import config
@@ -182,6 +183,10 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
     async def ListDocuments(self, request: vector_service_pb2.ListDocumentsRequest, context) -> vector_service_pb2.ListDocumentsResponse:
         """Lists the documents held by this shard, with versions, for the coordinator's repair loop."""
         await self._fault_gate(context)
+        docs = self.vector_store.list_documents()
+        if request.num_buckets and request.buckets:
+            wanted = set(request.buckets)
+            docs = [d for d in docs if bucket_of(d.doc_id, request.num_buckets) in wanted]
         return vector_service_pb2.ListDocumentsResponse(documents=[
             vector_service_pb2.DocumentSummary(
                 doc_id=info.doc_id,
@@ -190,8 +195,17 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
                 replication_factor=info.replication_factor,
                 metadata_json=json.dumps(info.metadata),
             )
-            for info in self.vector_store.list_documents()
+            for info in docs
         ])
+
+    async def DigestDocuments(self, request: vector_service_pb2.DigestRequest, context) -> vector_service_pb2.DigestResponse:
+        """Per-bucket digests of (doc_id, version), so repair can skip buckets that haven't changed."""
+        await self._fault_gate(context)
+        if not 1 <= request.num_buckets <= 65536:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "num_buckets must be 1-65536")
+        docs = self.vector_store.list_documents()
+        digests, counts = bucket_digests(((d.doc_id, d.version) for d in docs), request.num_buckets)
+        return vector_service_pb2.DigestResponse(digests=digests, counts=counts, document_count=len(docs))
 
     async def FetchDocument(self, request: vector_service_pb2.FetchDocumentRequest, context) -> vector_service_pb2.FetchDocumentResponse:
         """Returns a document's chunks with their embeddings so it can be copied to another shard."""

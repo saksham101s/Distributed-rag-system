@@ -57,3 +57,15 @@ def test_consistent_hash_ring_distribution_balance():
     for node, pct in dist.items():
         # Each node should own roughly 33.3% of ring space (+- 10%)
         assert 23.0 <= pct <= 43.0, f"Node {node} ring share {pct}% is unbalanced."
+
+
+def test_replica_sets_and_coverage():
+    from shared.consistent_hash import ConsistentHashRing
+    ring = ConsistentHashRing(virtual_nodes_per_node=20)
+    for n in ("a", "b", "c"):
+        ring.add_node(n)
+    sets = ring.replica_sets(2)
+    assert all(len(s) == 2 for s in sets) and set().union(*sets) == {"a", "b", "c"}
+    assert ring.covers({"a", "b"}, 2) and ring.covers({"a", "b", "c"}, 2)
+    assert not ring.covers({"a"}, 2) and not ring.covers({"a", "b"}, 1)
+    assert ring.covers({"a", "b", "c"}, 1)

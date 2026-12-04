@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from proto_gen import vector_service_pb2, vector_service_pb2_grpc
@@ -103,11 +103,16 @@ class ScatterGatherEngine:
         query_text: str = "",
         mode: str = "vector",
         candidates: Optional[int] = None,
+        covered: Optional[Callable[[Set[str]], bool]] = None,
     ) -> Tuple[List[SearchResult], Dict[str, Any]]:
         """Fans out SearchVector to all active shards concurrently, merges top-K, and handles timeouts gracefully.
 
         mode="hybrid" (needs `query_text`): every shard also returns BM25 hits; each list is merged across shards,
         then the two are fused with RRF. Each list is `candidates` deep (default max(top_k, HYBRID_CANDIDATES)).
+
+        `covered(responded_shard_ids)` → True once the shards that answered hold a replica of every key. From then
+        on the remaining (straggling) shards get STRAGGLER_GRACE_MS more, then are skipped: their data has
+        already been searched on its other replicas.
         """
         start_time = time.perf_counter()
         hybrid = mode == "hybrid" and bool(query_text.strip())
@@ -148,13 +153,39 @@ class ScatterGatherEngine:
                 logger.error(f"ScatterGather: Shard '{shard_id}' RPC FAILED ({e}) after {duration_ms:.2f}ms")
                 return shard_id, None, duration_ms, str(e)
 
-        # Launch concurrent async scatter tasks across all active shards
-        tasks = [_query_single_shard(shard_id, stub) for shard_id, stub in shard_stubs.items()]
-        results_from_shards = await asyncio.gather(*tasks, return_exceptions=True)
+        # Launch concurrent async scatter tasks across all active shards; collect as they finish
+        loop = asyncio.get_running_loop()
+        tasks = {asyncio.create_task(_query_single_shard(shard_id, stub)): shard_id for shard_id, stub in shard_stubs.items()}
+        pending = set(tasks)
+        results_from_shards: List[Any] = []
+        responded: Set[str] = set()
+        skipped: List[str] = []
+        grace_deadline: Optional[float] = None
+        while pending:
+            wait_for = None if grace_deadline is None else max(0.0, grace_deadline - loop.time())
+            done, pending = await asyncio.wait(pending, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
+            if not done:  # grace period over: skip the stragglers
+                for task in pending:
+                    task.cancel()
+                    skipped.append(tasks[task])
+                await asyncio.gather(*pending, return_exceptions=True)
+                break
+            for task in done:
+                item = task.result()
+                results_from_shards.append(item)
+                if item[3] is None:
+                    responded.add(item[0])
+            if (grace_deadline is None and pending and covered is not None and config.STRAGGLER_GRACE_MS >= 0
+                    and covered(responded)):
+                grace_deadline = loop.time() + config.STRAGGLER_GRACE_MS / 1000.0
 
         all_retrieved_results: List[SearchResult] = []
         keyword_results: List[SearchResult] = []
-        shard_metrics: Dict[str, Any] = {}
+        shard_metrics: Dict[str, Any] = {
+            shard_id: {"status": "skipped", "latency_ms": round((time.perf_counter() - start_time) * 1000.0, 2),
+                       "items_retrieved": 0}
+            for shard_id in skipped
+        }
         is_degraded = False
         errors_list = []
 
@@ -204,6 +235,7 @@ class ScatterGatherEngine:
             "shards_successful": sum(1 for m in shard_metrics.values() if m.get("status") == "success"),
             "candidates_retrieved": len(all_retrieved_results) + len(keyword_results),
             "retrieval_mode": "hybrid" if hybrid else "vector",
+            "stragglers_skipped": sorted(skipped),
             "unique_results": len(top_k_merged),
             "degraded": is_degraded,
             "errors": errors_list,

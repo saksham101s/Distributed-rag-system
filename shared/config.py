@@ -41,9 +41,21 @@ class SystemConfig(BaseModel):
     DEFAULT_REPLICATION_FACTOR: int = int(os.getenv("REPLICATION_FACTOR", "2"))
     VIRTUAL_NODES_PER_SHARD: int = int(os.getenv("VIRTUAL_NODES", "100"))
     SHARD_TIMEOUT_SECONDS: float = float(os.getenv("SHARD_TIMEOUT_SECONDS", "1.5"))
+    # Tail-tolerant reads: once the shards that answered hold a replica of every key, wait this much longer for
+    # the rest, then skip them. Negative = always wait for every shard (up to SHARD_TIMEOUT_SECONDS).
+    STRAGGLER_GRACE_MS: float = float(os.getenv("STRAGGLER_GRACE_MS", "50"))
     HEARTBEAT_INTERVAL_SECONDS: float = float(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "2.0"))
     # Periodic anti-entropy pass; membership changes also trigger one immediately. 0 disables the periodic pass.
     REPAIR_INTERVAL_SECONDS: float = float(os.getenv("REPAIR_INTERVAL_SECONDS", "30"))
+    # Incremental repair: shards report per-bucket digests and only changed buckets are listed.
+    # Every REPAIR_FULL_EVERY-th pass lists everything anyway (1 = always full).
+    REPAIR_DIGEST_BUCKETS: int = int(os.getenv("REPAIR_DIGEST_BUCKETS", "256"))
+    REPAIR_FULL_EVERY: int = int(os.getenv("REPAIR_FULL_EVERY", "10"))
+    # Several coordinators can share one Redis: a lease picks the one that runs background repair, and each one
+    # reloads tombstones + node-registry changes from Redis every STATE_SYNC_SECONDS
+    COORDINATOR_ID: str = os.getenv("COORDINATOR_ID", "")
+    LEADER_LEASE_SECONDS: float = float(os.getenv("LEADER_LEASE_SECONDS", "10"))
+    STATE_SYNC_SECONDS: float = float(os.getenv("STATE_SYNC_SECONDS", "5"))
     # Minimum shard acks for an ingest to succeed (clamped to the replication factor). 1 = AP-leaning default.
     WRITE_QUORUM: int = int(os.getenv("WRITE_QUORUM", "1"))
     # Tombstones older than this are dropped by repair (a shard offline longer than this may resurrect a deleted doc)

@@ -72,7 +72,22 @@ message DeleteDocumentResponse {
   int32 deleted_count = 1;
 }
 
-message ListDocumentsRequest {}
+message ListDocumentsRequest {
+  // Optional filter: only docs whose shared.digest.bucket_of(doc_id, num_buckets) is in `buckets`
+  uint32 num_buckets = 1;
+  repeated uint32 buckets = 2;
+}
+
+// Per-bucket XOR digests of this shard's (doc_id, version) pairs, for incremental repair
+message DigestRequest {
+  uint32 num_buckets = 1;
+}
+
+message DigestResponse {
+  repeated uint64 digests = 1;
+  repeated uint32 counts = 2;
+  int32 document_count = 3;
+}
 
 message DocumentSummary {
   string doc_id = 1;
@@ -115,4 +130,5 @@ service VectorStoreService {
   rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
   rpc FetchDocument(FetchDocumentRequest) returns (FetchDocumentResponse);
   rpc SetFault(FaultRequest) returns (FaultResponse);
+  rpc DigestDocuments(DigestRequest) returns (DigestResponse);
 }

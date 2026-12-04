@@ -6,13 +6,15 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import hashlib
 import hmac
+import socket
+import uuid
 import json
 import logging
 import asyncio
 import threading
 import time
 from contextlib import asynccontextmanager
-from typing import List, Dict, Any, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -83,6 +85,17 @@ class CoordinatorState:
         self._lock = asyncio.Lock()
         self._repair_lock = asyncio.Lock()
         self.repair_requested = asyncio.Event()
+        # Multi-coordinator: identity, leadership (lease in Redis), last registry/tombstone sync
+        self.coordinator_id = config.COORDINATOR_ID or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        self.is_leader = False
+        self._last_version = 0
+        # Smallest replication factor of any stored doc (from ingests and full repair listings); straggler skipping
+        # needs every doc to have a second copy
+        self.min_replication_factor = config.DEFAULT_REPLICATION_FACTOR
+        self._last_sync = 0.0
+        # Incremental repair: bucket digests seen at the start of the last clean pass, and the membership they belong to
+        self._repair_baseline: Optional[Dict[str, Any]] = None
+        self._passes_since_full = 0
         self.events = EventBus()
         # shard_id -> last injected fault {"mode", "latency_ms"} (dev-only chaos endpoints)
         self.faults: Dict[str, Dict[str, Any]] = {}
@@ -108,6 +121,55 @@ class CoordinatorState:
         nodes = merge_node_registry(configured, overrides)
         logger.info(f"Coordinator state ({self.state.backend}): {len(self.tombstones)} tombstones, nodes {sorted(nodes)}")
         return nodes
+
+    async def refresh_leadership(self) -> bool:
+        """Takes or renews the leader lease. Only the leader runs the background repair loop."""
+        try:
+            leader = await asyncio.to_thread(
+                self.state.acquire_lease, self.coordinator_id, int(config.LEADER_LEASE_SECONDS * 1000))
+        except Exception as e:
+            logger.error(f"Leader lease check failed ({e}); not acting as leader")
+            leader = False
+        if leader != self.is_leader:
+            self.is_leader = leader
+            logger.info(f"Coordinator {self.coordinator_id} is {'now' if leader else 'no longer'} the repair leader")
+            self.events.publish("leader_changed", {"coordinator_id": self.coordinator_id, "leader": leader})
+            if leader:
+                self._repair_baseline = None  # another coordinator may have changed things: start with a full pass
+                self.repair_requested.set()
+        return leader
+
+    async def sync_state(self, force: bool = False) -> Dict[str, Any]:
+        """Reloads tombstones and node-registry changes written by other coordinators (Redis backend only).
+        New shards are registered (they join the ring at the next heartbeat); removed ones are dropped."""
+        if self.state.backend != "redis" or (not force and time.time() - self._last_sync < config.STATE_SYNC_SECONDS):
+            return {"added": [], "removed": []}
+        self._last_sync = time.time()
+        try:
+            tombstones = await asyncio.to_thread(self.state.load_tombstones)
+            overrides = await asyncio.to_thread(self.state.load_nodes)
+        except Exception as e:
+            logger.error(f"State sync failed: {e}")
+            return {"added": [], "removed": []}
+        self.tombstones = tombstones
+        configured = {shard_id: f"{host}:{port}" for shard_id, host, port in config.shard_nodes()}
+        wanted = merge_node_registry(configured, overrides)
+        added = [s for s in wanted if s not in self.nodes]
+        removed = [s for s in self.nodes if s not in wanted and not self.nodes[s]["draining"]]
+        for shard_id in added:
+            host, port = parse_address(wanted[shard_id])
+            await self.register_node(shard_id, host, port, healthy=False)
+            self.events.publish("node_added", {"shard_id": shard_id, "address": wanted[shard_id]})
+        for shard_id in removed:
+            async with self._lock:
+                info = self.nodes.pop(shard_id)
+                self.ring.remove_node(shard_id)
+            await info["channel"].close()
+            RAG_NODE_HEALTH.labels(shard_id=shard_id).set(0)
+            self.events.publish("node_removed", {"shard_id": shard_id, "address": info["address"]})
+        if added or removed:
+            logger.info(f"State sync: registered {added}, dropped {removed}")
+        return {"added": added, "removed": removed}
 
     async def register_node(self, shard_id: str, host: str, port: int, healthy: bool = True):
         """Registers a shard node endpoint and creates its gRPC channel. With `healthy` it joins the ring right away;
@@ -232,8 +294,10 @@ class CoordinatorState:
         needs. If fewer healthy target shards exist, nothing is written (503).
         """
         rf = replication_factor or config.DEFAULT_REPLICATION_FACTOR
+        self.min_replication_factor = min(self.min_replication_factor, rf)
         quorum = max(1, min(write_quorum or config.WRITE_QUORUM, rf))
-        version = time.time_ns()
+        # Strictly increasing per coordinator even if two ingests land in the same clock tick
+        version = self._last_version = max(time.time_ns(), self._last_version + 1)
         target_shards = self.ring.get_nodes(doc_id, replication_factor=rf)
         if not target_shards:
             raise HTTPException(status_code=503, detail="No active shard nodes available in hash ring.")
@@ -325,8 +389,16 @@ class CoordinatorState:
             stubs = await self.get_active_stubs()
             summary: Dict[str, Any] = {"copied": 0, "trimmed": 0, "tombstoned": 0, "errors": []}
             await self._prune_tombstones()
-            holders, list_errors = await self._collect_listings()
+            scope, buckets, snapshot = await self._repair_scope(stubs)
+            if scope == "none":
+                holders, list_errors = {}, []
+            else:
+                holders, list_errors = await self._collect_listings(buckets if scope == "incremental" else None)
             summary["errors"].extend(f"list: {e}" for e in list_errors)
+            if scope == "full" and not list_errors:
+                self.min_replication_factor = min(
+                    [config.DEFAULT_REPLICATION_FACTOR] + [d.replication_factor or config.DEFAULT_REPLICATION_FACTOR
+                                                            for held in holders.values() for d in held.values()])
 
             for doc_id, held in holders.items():
                 try:
@@ -368,7 +440,16 @@ class CoordinatorState:
 
             if summary["copied"] or summary["trimmed"] or summary["tombstoned"]:
                 await asyncio.to_thread(self.cache.invalidate_all)
+            # Next pass compares against the digests taken at the *start* of this one, so anything that changed
+            # while it ran (including its own copies and trims) is checked again
+            if summary["errors"] or snapshot is None:
+                self._repair_baseline = None
+            else:
+                self._repair_baseline = snapshot
+            self._passes_since_full = 0 if scope == "full" else self._passes_since_full + 1
             summary.update({
+                "scope": scope,
+                "buckets_checked": len(buckets) if scope == "incremental" else (0 if scope == "none" else config.REPAIR_DIGEST_BUCKETS),
                 "documents_seen": len(holders),
                 "shards": sorted(stubs),
                 "duration_ms": round((time.perf_counter() - start) * 1000.0, 2),
@@ -379,6 +460,50 @@ class CoordinatorState:
                 logger.info(f"REPAIR: {summary}")
                 self.events.publish("repair_completed", summary)
             return summary
+
+    def straggler_check(self) -> Optional[Callable[[Set[str]], bool]]:
+        """For tail-tolerant reads: a predicate "do these responding shards hold a replica of every key?", or None
+        when skipping slow shards isn't known to be safe (no clean repair yet, repair pending, or rf < 2 docs)."""
+        if (config.STRAGGLER_GRACE_MS < 0 or not self.last_repair or self.last_repair.get("errors")
+                or self.repair_requested.is_set() or self.min_replication_factor < 2):
+            return None
+        sets = self.ring.replica_sets(self.min_replication_factor)
+        return lambda responded: bool(sets) and all(s & responded for s in sets)
+
+    def _membership_signature(self, stubs: Dict[str, Any]) -> str:
+        """Changes whenever the set of shards, the ring, or the tombstones change (each needs a full pass)."""
+        parts = [",".join(sorted(stubs)), ",".join(sorted(self.ring.get_all_nodes())),
+                 ",".join(f"{d}:{v}" for d, v in sorted(self.tombstones.items()))]
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+    async def _repair_scope(self, stubs: Dict[str, Any]) -> Tuple[str, List[int], Optional[Dict[str, Any]]]:
+        """Decides what this repair pass must look at: ("full" | "incremental" | "none", dirty buckets, digest snapshot).
+
+        The snapshot is None when a digest call failed (then the pass is full and no baseline is kept).
+        """
+        n = max(1, config.REPAIR_DIGEST_BUCKETS)
+
+        async def digest(shard_id: str):
+            resp = await asyncio.wait_for(
+                stubs[shard_id].DigestDocuments(vector_service_pb2.DigestRequest(num_buckets=n)),
+                timeout=config.SHARD_TIMEOUT_SECONDS,
+            )
+            return shard_id, list(resp.digests)
+
+        results = await asyncio.gather(*(digest(s) for s in stubs), return_exceptions=True)
+        if any(isinstance(r, Exception) for r in results):
+            return "full", [], None
+        snapshot = {"signature": self._membership_signature(stubs), "buckets": n, "digests": dict(results)}
+
+        base = self._repair_baseline
+        if (base is None or base["signature"] != snapshot["signature"] or base["buckets"] != n
+                or config.REPAIR_FULL_EVERY <= 1 or self._passes_since_full + 1 >= config.REPAIR_FULL_EVERY):
+            return "full", [], snapshot
+        dirty = sorted({
+            b for shard_id, digests in snapshot["digests"].items()
+            for b, d in enumerate(digests) if base["digests"][shard_id][b] != d
+        })
+        return ("incremental" if dirty else "none"), dirty, snapshot
 
     async def _prune_tombstones(self):
         """Drops tombstones older than TOMBSTONE_TTL_SECONDS so the set doesn't grow forever."""
@@ -449,6 +574,8 @@ class CoordinatorState:
             "replication_factor": config.DEFAULT_REPLICATION_FACTOR,
             "write_quorum": max(1, min(config.WRITE_QUORUM, config.DEFAULT_REPLICATION_FACTOR)),
             "state_backend": self.state.backend,
+            "coordinator_id": self.coordinator_id,
+            "repair_leader": self.is_leader,
             "tombstones": len(self.tombstones),
             "ring_distribution": ring_dist,
             "nodes": [
@@ -467,13 +594,18 @@ class CoordinatorState:
             "chaos_enabled": config.CHAOS_ENABLED,
         }
 
-    async def _collect_listings(self) -> Tuple[Dict[str, Dict[str, vector_service_pb2.DocumentSummary]], List[str]]:
-        """ListDocuments on every healthy shard → ({doc_id: {shard_id: summary}}, errors)."""
+    async def _collect_listings(
+        self, buckets: Optional[List[int]] = None
+    ) -> Tuple[Dict[str, Dict[str, vector_service_pb2.DocumentSummary]], List[str]]:
+        """ListDocuments on every healthy shard → ({doc_id: {shard_id: summary}}, errors). `buckets` limits it to
+        docs in those digest buckets (incremental repair)."""
         stubs = await self.get_active_stubs()
+        request = (vector_service_pb2.ListDocumentsRequest(num_buckets=config.REPAIR_DIGEST_BUCKETS, buckets=buckets)
+                   if buckets else vector_service_pb2.ListDocumentsRequest())
 
         async def list_docs(shard_id: str):
             resp = await asyncio.wait_for(
-                stubs[shard_id].ListDocuments(vector_service_pb2.ListDocumentsRequest()),
+                stubs[shard_id].ListDocuments(request),
                 timeout=config.SHARD_TIMEOUT_SECONDS,
             )
             return shard_id, resp.documents
@@ -575,6 +707,8 @@ coordinator = CoordinatorState()
 async def _heartbeat_loop():
     while True:
         try:
+            await coordinator.refresh_leadership()
+            await coordinator.sync_state()
             await coordinator.check_node_health()
             if coordinator.events.subscriber_count:
                 coordinator.events.publish("cluster_status", coordinator.status_snapshot())
@@ -591,6 +725,8 @@ async def _repair_loop():
         except asyncio.TimeoutError:
             pass
         coordinator.repair_requested.clear()
+        if not coordinator.is_leader:
+            continue  # another coordinator holds the lease and runs repair
         try:
             await coordinator.repair()
         except Exception as e:
@@ -608,6 +744,10 @@ async def lifespan(app: FastAPI):
     yield
     for t in tasks:
         t.cancel()
+    try:  # hand the repair lease over right away instead of letting it expire
+        await asyncio.to_thread(coordinator.state.release_lease, coordinator.coordinator_id)
+    except Exception as e:
+        logger.warning(f"Could not release the leader lease: {e}")
     await coordinator.close()
 
 
@@ -818,7 +958,8 @@ async def _retrieve(
     rerank = rerank and reranker.enabled
     fetch = max(top_k, config.RERANK_CANDIDATES) if rerank else top_k
     results, telemetry = await coordinator.scatter_gather.execute_scatter_gather(
-        query_vector=query_vec, shard_stubs=active_stubs, top_k=fetch, query_text=query, mode=mode
+        query_vector=query_vec, shard_stubs=active_stubs, top_k=fetch, query_text=query, mode=mode,
+        covered=coordinator.straggler_check(),
     )
     telemetry["reranked"] = rerank
     if rerank:

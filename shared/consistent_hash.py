@@ -1,7 +1,7 @@
 import hashlib
 import bisect
 import logging
-from typing import List, Set, Dict, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 logger = logging.getLogger("ConsistentHashRing")
 
@@ -78,6 +78,27 @@ class ConsistentHashRing:
                 selected_nodes.append(physical_id)
 
         return selected_nodes
+
+    def replica_sets(self, replication_factor: int) -> Set[FrozenSet[str]]:
+        """Every distinct set of nodes that holds some arc of the key space (the rf nodes clockwise from each
+        virtual node). A set of nodes that intersects all of them can answer for every key."""
+        wanted = min(replication_factor, len(self.physical_nodes))
+        n = len(self.ring)
+        sets: Set[FrozenSet[str]] = set()
+        for i in range(n):
+            nodes: List[str] = []
+            for step in range(n):
+                if len(nodes) >= wanted:
+                    break
+                physical_id = self.ring[(i + step) % n][1]
+                if physical_id not in nodes:
+                    nodes.append(physical_id)
+            sets.add(frozenset(nodes))
+        return sets
+
+    def covers(self, nodes: Set[str], replication_factor: int) -> bool:
+        """True if `nodes` includes at least one replica of every key (given replication_factor copies each)."""
+        return bool(self.ring) and all(s & nodes for s in self.replica_sets(replication_factor))
 
     def get_all_nodes(self) -> List[str]:
         """Returns list of all active physical nodes."""

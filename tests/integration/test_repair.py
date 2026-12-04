@@ -134,3 +134,92 @@ async def test_hybrid_query_finds_exact_identifier_across_shards(cluster):
     assert telemetry["retrieval_mode"] == "hybrid" and not telemetry["degraded"]
     assert results[0].doc_id == "doc_tls" and results[0].keyword_score > 0 and results[0].fused_score
     assert len({r.chunk_id for r in results}) == len(results)
+
+
+async def test_incremental_repair_skips_quiet_cluster_and_targets_changed_buckets(cluster, monkeypatch):
+    from shared.config import config
+    monkeypatch.setattr(config, "REPAIR_FULL_EVERY", 100)
+    coord, _, servicers, _ = cluster
+    for doc_id, text in DOCS.items():
+        await coord.ingest(doc_id, text, replication_factor=2)
+
+    first = await coord.repair()
+    assert first["scope"] == "full" and first["documents_seen"] == len(DOCS)
+    quiet = await coord.repair()
+    assert quiet["scope"] == "none" and quiet["documents_seen"] == 0 and not quiet["copied"]
+
+    # Simulate disk loss on one shard that stays in the ring (no membership change)
+    victim = next(s for s in SHARDS if servicers[s].vector_store.count())
+    lost = sorted(d for d in DOCS if d in servicers[victim].vector_store.docs)
+    servicers[victim].vector_store.clear()
+    fixed = await coord.repair()
+    assert fixed["scope"] == "incremental" and fixed["copied"] == len(lost)
+    assert fixed["documents_seen"] < len(DOCS) or fixed["buckets_checked"] < config.REPAIR_DIGEST_BUCKETS
+    assert all(len(_holders(servicers, d)) == 2 for d in DOCS)
+
+
+async def test_full_repair_every_n_passes_and_on_membership_change(cluster, monkeypatch):
+    from shared.config import config
+    monkeypatch.setattr(config, "REPAIR_FULL_EVERY", 3)
+    coord, servers, _, _ = cluster
+    await coord.ingest("doc_raft", DOCS["doc_raft"], replication_factor=2)
+    scopes = [(await coord.repair())["scope"] for _ in range(5)]
+    assert scopes == ["full", "none", "none", "full", "none"]  # every 3rd pass lists everything
+
+    await servers["shard_c"].stop(0)
+    await coord.check_node_health()
+    assert (await coord.repair())["scope"] == "full"
+
+
+async def test_list_documents_bucket_filter_and_digests(cluster):
+    from proto_gen import vector_service_pb2
+    from shared.digest import bucket_digests, bucket_of
+    coord, _, servicers, _ = cluster
+    for doc_id, text in DOCS.items():
+        await coord.ingest(doc_id, text, replication_factor=3)
+    stub = (await coord.get_active_stubs())["shard_a"]
+    wanted = bucket_of("doc_raft", 16)
+    resp = await stub.ListDocuments(vector_service_pb2.ListDocumentsRequest(num_buckets=16, buckets=[wanted]))
+    assert "doc_raft" in {d.doc_id for d in resp.documents}
+    assert all(bucket_of(d.doc_id, 16) == wanted for d in resp.documents)
+
+    digest = await stub.DigestDocuments(vector_service_pb2.DigestRequest(num_buckets=16))
+    expected, counts = bucket_digests(((d.doc_id, d.version) for d in servicers["shard_a"].vector_store.list_documents()), 16)
+    assert list(digest.digests) == expected and list(digest.counts) == counts and digest.document_count == len(DOCS)
+
+
+def test_digests_are_order_independent_and_version_sensitive():
+    from shared.digest import bucket_digests
+    a, _ = bucket_digests([("x", 1), ("y", 2), ("z", 3)], 4)
+    b, _ = bucket_digests([("z", 3), ("x", 1), ("y", 2)], 4)
+    c, _ = bucket_digests([("x", 1), ("y", 9), ("z", 3)], 4)
+    assert a == b and a != c
+
+
+async def test_slow_shard_is_skipped_once_replicas_cover_the_ring(cluster, monkeypatch):
+    from shared.config import config
+    monkeypatch.setattr(config, "STRAGGLER_GRACE_MS", 20)
+    coord, _, servicers, _ = cluster
+    for doc_id, text in DOCS.items():
+        await coord.ingest(doc_id, text, replication_factor=2)
+    stubs = await coord.get_active_stubs()
+    vec = embeddings_engine.embed_text("How does Raft replicate its log?")
+
+    # Before any clean repair pass, placement isn't known to be safe: no skipping
+    assert coord.straggler_check() is None
+    assert (await coord.repair())["errors"] == []
+    check = coord.straggler_check()
+    assert check is not None and check({"shard_a", "shard_b", "shard_c"}) and not check({"shard_a"})
+
+    servicers["shard_c"].fault_mode, servicers["shard_c"].fault_latency_ms = "slow", 1000
+    results, telemetry = await coord.scatter_gather.execute_scatter_gather(vec, stubs, top_k=4, covered=check)
+    assert telemetry["stragglers_skipped"] == ["shard_c"] and not telemetry["degraded"]
+    assert telemetry["shard_metrics"]["shard_c"]["status"] == "skipped"
+    assert telemetry["total_scatter_latency_ms"] < 500
+    assert {r.doc_id for r in results} == set(DOCS)  # every doc still found via its other replica
+
+    # Without the predicate (or with rf=1 docs) the coordinator waits for the slow shard
+    _, slow = await coord.scatter_gather.execute_scatter_gather(vec, stubs, top_k=4)
+    assert slow["stragglers_skipped"] == [] and slow["total_scatter_latency_ms"] >= 1000
+    await coord.ingest("doc_single", "A document stored once.", replication_factor=1)
+    assert coord.straggler_check() is None
