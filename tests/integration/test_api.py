@@ -313,3 +313,13 @@ async def test_catalog_is_cached_until_something_changes(api):
     await client.delete("/api/v1/documents/c1")
     assert (await client.get("/api/v1/documents")).json()["total"] == 1
     assert calls == 3
+
+
+async def test_healthz_is_open_and_reports_readiness(api, monkeypatch):
+    client, coord, _ = api
+    monkeypatch.setattr(config, "API_KEY", "s3cret")  # no key needed for the load balancer / container healthcheck
+    r = await client.get("/healthz")
+    assert r.status_code == 200 and r.json()["healthy_shards"] == 3
+    for info in coord.nodes.values():
+        info["healthy"] = False
+    assert (await client.get("/healthz")).status_code == 503

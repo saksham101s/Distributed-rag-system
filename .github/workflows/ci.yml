@@ -15,9 +15,9 @@ permissions:
 
 jobs:
   backend:
-    name: Backend tests + chaos + retrieval gate
+    name: Backend tests, chaos, retrieval gate, browser e2e
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       HF_HOME: ${{ github.workspace }}/.hf-cache
     steps:
@@ -53,6 +53,32 @@ jobs:
           python -m evaluation.run_eval --dataset mini --mode hybrid --no-save | tee benchmark.md
           cat benchmark.md >> "$GITHUB_STEP_SUMMARY"
 
+      # Browser end-to-end: Chromium against a real cluster (3 shard processes + coordinator serving the built UI)
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build the UI
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Install Chromium for Playwright
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: End-to-end tests (Playwright)
+        working-directory: frontend
+        env:
+          PYTHON: python
+        run: npx playwright test
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+
   frontend:
     name: Frontend typecheck, tests, build
     runs-on: ubuntu-latest
@@ -73,14 +99,24 @@ jobs:
       - run: npm run build
 
   docker:
-    name: Compose config + image builds
+    name: Docker images + compose stack smoke test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Validate docker-compose.yml
-        run: docker compose config --quiet
+        run: docker compose --profile ha config --quiet
       - name: Build shard image
         run: docker build --target shard -t rag-shard:ci .
       - name: Build coordinator image
         run: docker build --target coordinator -t rag-coordinator:ci .
+      - name: Start the full stack (2 coordinators + LB, 3 shards, Redis, Prometheus, Jaeger, Grafana)
+        run: docker compose --profile ha up -d --build --wait --wait-timeout 300
+      - name: Compose smoke test (ingest/query via both coordinators + LB, traces, dashboards, metrics)
+        run: python3 scripts/compose_smoke.py
+      - name: Container logs
+        if: failure()
+        run: docker compose --profile ha logs --no-color --tail=200
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile ha down -v

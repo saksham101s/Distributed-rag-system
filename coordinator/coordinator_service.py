@@ -1403,6 +1403,16 @@ async def query_stream(req: DistributedQueryRequest):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/healthz")
+async def healthz():
+    """Readiness for load balancers and container healthchecks (no auth): 200 once at least one shard is in the
+    ring, else 503."""
+    healthy = sum(1 for n in coordinator.nodes.values() if n["healthy"])
+    body = {"status": "ok" if healthy else "no_healthy_shards", "coordinator_id": coordinator.coordinator_id,
+            "healthy_shards": healthy, "total_shards": len(coordinator.nodes)}
+    return JSONResponse(status_code=200 if healthy else 503, content=body)
+
+
 @app.get("/api/v1/auth/whoami")
 async def whoami(request: Request):
     """Whether auth is on, and the caller's role (so the UI can hide what it can't do)."""
@@ -1500,5 +1510,8 @@ else:
 
 
 if __name__ == "__main__":
+    import argparse
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    parser = argparse.ArgumentParser(description="Distributed RAG coordinator (REST API + UI)")
+    parser.add_argument("--port", type=int, default=int(os.getenv("COORDINATOR_PORT", "8000")))
+    uvicorn.run(app, host="0.0.0.0", port=parser.parse_args().port)
