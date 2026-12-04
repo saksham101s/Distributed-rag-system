@@ -92,8 +92,8 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `docker/grafana/` | Provisioned Prometheus + Jaeger datasources, `dashboards/rag-overview.json` (10 panels: health, query p50/95/99, cache hits, per-shard latency/outcomes, repair). |
 | `tests/load/locustfile.py` | Locust: 4:1 query:ingest against the coordinator. |
 | `scripts/seed_documents.py` | POSTs 4 sample docs to a running coordinator. |
-| `scripts/generate_pdf_guide.py` | `[input.md] [output.html]`, default `docs/ARCHITECTURE.md` → `SYSTEM_ARCHITECTURE_GUIDE.html` (printable). |
-| `SYSTEM_ARCHITECTURE_GUIDE.html`, `yo.pdf` | Older generated guide artifacts (not source; may be out of date). |
+| `scripts/generate_pdf_guide.py` | `[input.md] [output.html]`, default `docs/ARCHITECTURE.md` → `docs/legacy/SYSTEM_ARCHITECTURE_GUIDE.html` (printable). |
+| `docs/legacy/` (`SYSTEM_ARCHITECTURE_GUIDE.html`, `architecture-guide-old.pdf`) | Older generated guide artifacts (not source; may be out of date). |
 | `Dockerfile` | Multi-target: `shard` (requirements-shard.txt only) and `coordinator` (CPU torch, full requirements, embedding model pre-downloaded). |
 | `docker-compose.yml`, `docker/prometheus.yml` | Coordinator (with `SHARD_NODES` using service names), 3 shards (each with a `shard_N_data` volume at `/data` = `SNAPSHOT_DIR`, `INDEX_TYPE`), redis (`--appendonly yes`, `redis_data` volume), prometheus, jaeger (:16686, OTLP :4317), grafana (:3000, anonymous viewer). All services export traces with `TRACING_EXPORTER=otlp`. |
 | `requirements.txt` / `requirements-shard.txt` | Full stack (includes `-r requirements-shard.txt`) / shard runtime only. |
