@@ -29,6 +29,8 @@ message SearchRequest {
   string shard_id = 1;
   repeated float query_vector = 2;
   int32 top_k = 3;
+  string query_text = 4;  // needed for keyword search
+  string mode = 5;        // "" / "vector" = FAISS only; "hybrid" = also return keyword_results (BM25)
 }
 
 message SearchResultItem {
@@ -40,12 +42,14 @@ message SearchResultItem {
   string metadata_json = 6;
   string shard_id = 7;
   int64 doc_version = 8;
+  float keyword_score = 9;  // BM25 score; set on keyword_results only
 }
 
 message SearchResponse {
   repeated SearchResultItem results = 1;
   string shard_id = 2;
   float latency_ms = 3;
+  repeated SearchResultItem keyword_results = 4;  // BM25 hits (score = their cosine similarity), hybrid mode only
 }
 
 message HealthCheckRequest {

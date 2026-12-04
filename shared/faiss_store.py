@@ -6,6 +6,7 @@ import logging
 from typing import List, Dict, Any, Optional, Set, Tuple
 import numpy as np
 from pydantic import BaseModel
+from shared.bm25 import BM25Index
 from shared.document_processor import DocumentChunk
 
 logger = logging.getLogger("FAISSVectorStore")
@@ -24,6 +25,8 @@ class SearchResult(BaseModel):
     shard_id: Optional[str] = None
     doc_version: int = 0
     replica_shards: List[str] = []  # other shards that returned this same chunk (set by the coordinator merge)
+    keyword_score: Optional[float] = None  # BM25 score, if the chunk was a keyword hit
+    fused_score: Optional[float] = None  # reciprocal-rank-fusion score (hybrid retrieval only)
 
 
 class DocumentInfo(BaseModel):
@@ -55,6 +58,8 @@ class FAISSVectorStore:
         # Tracking: doc_id -> int_ids, and doc_id -> version / replication info
         self.doc_to_ids: Dict[str, Set[int]] = {}
         self.docs: Dict[str, DocumentInfo] = {}
+        # Keyword index over the same int ids (rebuilt from chunk text on load, so snapshots don't store it)
+        self.bm25 = BM25Index()
         self._next_id: int = 1
         # Bumped on every change; a snapshot records the value it saved so unchanged stores aren't rewritten
         self.mutations: int = 0
@@ -89,6 +94,7 @@ class FAISSVectorStore:
                 assigned_ids.append(int_id)
                 self.id_to_chunk[int_id] = chunk
                 self.chunk_id_to_int[chunk.chunk_id] = int_id
+                self.bm25.add(int_id, chunk.text)
                 self.doc_to_ids.setdefault(chunk.doc_id, set()).add(int_id)
                 info = self.docs.setdefault(chunk.doc_id, DocumentInfo(doc_id=chunk.doc_id))
                 info.chunk_count = len(self.doc_to_ids[chunk.doc_id])
@@ -157,11 +163,37 @@ class FAISSVectorStore:
                 ))
             return results
 
+    def keyword_search(self, query_text: str, query_vector: np.ndarray, top_k: int = 5) -> List[SearchResult]:
+        """BM25 top-k. Each hit also gets its cosine similarity to `query_vector` as `score`, so it's comparable for display."""
+        query_vector = self._check_vectors(query_vector)[0]
+        with self._lock:
+            hits = self.bm25.search(query_text, top_k)
+            results = []
+            for int_id, bm25_score in hits:
+                chunk = self.id_to_chunk.get(int_id)
+                if chunk is None:
+                    continue
+                info = self.docs.get(chunk.doc_id)
+                cosine = float(np.dot(self.index.reconstruct(int(int_id)), query_vector))
+                results.append(SearchResult(
+                    chunk_id=chunk.chunk_id,
+                    doc_id=chunk.doc_id,
+                    text=chunk.text,
+                    score=cosine,
+                    keyword_score=float(bm25_score),
+                    chunk_index=chunk.chunk_index,
+                    metadata=chunk.metadata,
+                    shard_id=self.shard_id,
+                    doc_version=info.version if info else 0,
+                ))
+            return results
+
     def _remove_ids(self, int_ids: List[int]):
         if not int_ids:
             return
         self.index.remove_ids(faiss.IDSelectorBatch(np.array(int_ids, dtype=np.int64)))
         for int_id in int_ids:
+            self.bm25.remove(int_id)
             chunk = self.id_to_chunk.pop(int_id, None)
             if chunk is None:
                 continue
@@ -214,6 +246,7 @@ class FAISSVectorStore:
             self.chunk_id_to_int.clear()
             self.doc_to_ids.clear()
             self.docs.clear()
+            self.bm25 = BM25Index()
             self._next_id = 1
             self.mutations += 1
 
@@ -276,6 +309,9 @@ class FAISSVectorStore:
             for i, c in chunks.items():
                 self.doc_to_ids.setdefault(c.doc_id, set()).add(i)
             self.docs = {d: DocumentInfo(**info) for d, info in meta["docs"].items()}
+            self.bm25 = BM25Index()
+            for i, c in chunks.items():
+                self.bm25.add(i, c.text)
             self._next_id = max(meta["next_id"], max(chunks, default=0) + 1)
             self.saved_mutations = self.mutations
         logger.info(f"[{self.shard_id}] Snapshot loaded from {path}: {len(self.docs)} docs, {index.ntotal} vectors")

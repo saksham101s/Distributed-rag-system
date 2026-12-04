@@ -133,10 +133,14 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
             )
         try:
             query_vec = np.array(request.query_vector, dtype=np.float32)
-            results: List[SearchResult] = self.vector_store.search(query_vec, top_k=request.top_k or config.DEFAULT_TOP_K)
+            top_k = request.top_k or config.DEFAULT_TOP_K
+            results: List[SearchResult] = self.vector_store.search(query_vec, top_k=top_k)
+            keyword: List[SearchResult] = []
+            if request.mode == "hybrid" and request.query_text.strip():
+                keyword = self.vector_store.keyword_search(request.query_text, query_vec, top_k=top_k)
 
-            pb_items = [
-                vector_service_pb2.SearchResultItem(
+            def to_pb(r: SearchResult) -> vector_service_pb2.SearchResultItem:
+                return vector_service_pb2.SearchResultItem(
                     chunk_id=r.chunk_id,
                     doc_id=r.doc_id,
                     text=r.text,
@@ -145,13 +149,16 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
                     metadata_json=json.dumps(r.metadata),
                     shard_id=self.shard_id,
                     doc_version=r.doc_version,
+                    keyword_score=r.keyword_score or 0.0,
                 )
-                for r in results
-            ]
 
+            pb_items = [to_pb(r) for r in results]
+            pb_keyword = [to_pb(r) for r in keyword]
             elapsed_ms = (time.perf_counter() - start) * 1000.0
-            logger.info(f"[{self.shard_id}] Vector search completed in {elapsed_ms:.2f}ms. Returned {len(pb_items)} items.")
-            return vector_service_pb2.SearchResponse(results=pb_items, shard_id=self.shard_id, latency_ms=elapsed_ms)
+            logger.info(f"[{self.shard_id}] Search ({request.mode or 'vector'}) completed in {elapsed_ms:.2f}ms. "
+                        f"Returned {len(pb_items)} vector + {len(pb_keyword)} keyword items.")
+            return vector_service_pb2.SearchResponse(
+                results=pb_items, keyword_results=pb_keyword, shard_id=self.shard_id, latency_ms=elapsed_ms)
         except Exception as e:
             logger.error(f"[{self.shard_id}] Search error: {e}")
             await context.abort(grpc.StatusCode.INTERNAL, f"search failed: {e}")

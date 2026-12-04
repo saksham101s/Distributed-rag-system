@@ -35,15 +35,15 @@ class QueryCache:
             return int(self.redis_client.get(GENERATION_KEY) or 0)
         return self._memory_generation
 
-    def _get_key(self, query: str, top_k: int, generation: int) -> str:
-        """Generates deterministic cache key from query text, top_k and cache generation."""
-        h = hashlib.md5(f"{query.strip().lower()}_top{top_k}".encode()).hexdigest()
+    def _get_key(self, query: str, top_k: int, generation: int, mode: str = "vector") -> str:
+        """Generates deterministic cache key from query text, top_k, retrieval mode and cache generation."""
+        h = hashlib.md5(f"{query.strip().lower()}_top{top_k}_{mode}".encode()).hexdigest()
         return f"rag:cache:g{generation}:{h}"
 
-    def get(self, query: str, top_k: int = 5) -> Optional[Dict[str, Any]]:
+    def get(self, query: str, top_k: int = 5, mode: str = "vector") -> Optional[Dict[str, Any]]:
         """Retrieves cached RAG query result if available."""
         try:
-            key = self._get_key(query, top_k, self._generation())
+            key = self._get_key(query, top_k, self._generation(), mode)
             if self.redis_client:
                 data = self.redis_client.get(key)
                 payload = json.loads(data) if data else None
@@ -62,10 +62,10 @@ class QueryCache:
         logger.info(f"QueryCache: {'HIT' if payload else 'MISS'} for query '{query[:30]}...'")
         return payload
 
-    def set(self, query: str, top_k: int, response_data: Dict[str, Any]):
+    def set(self, query: str, top_k: int, response_data: Dict[str, Any], mode: str = "vector"):
         """Stores RAG query result in cache with TTL."""
         try:
-            key = self._get_key(query, top_k, self._generation())
+            key = self._get_key(query, top_k, self._generation(), mode)
             if self.redis_client:
                 self.redis_client.setex(key, self.ttl_seconds, json.dumps(response_data))
             else:

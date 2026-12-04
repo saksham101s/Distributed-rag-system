@@ -21,36 +21,97 @@ class ScatterGatherEngine:
         self.score_threshold = score_threshold
 
     @staticmethod
-    def merge_results(results: List[SearchResult], top_k: int, score_threshold: float = 0.0) -> List[SearchResult]:
-        """Merges per-shard hits: drops chunks from stale doc versions, dedups replicas by chunk_id, sorts by score, cuts to top_k."""
-        latest_version: Dict[str, int] = {}
+    def latest_versions(results: List[SearchResult]) -> Dict[str, int]:
+        """Newest doc_version seen per doc_id."""
+        latest: Dict[str, int] = {}
         for r in results:
-            latest_version[r.doc_id] = max(latest_version.get(r.doc_id, 0), r.doc_version)
+            latest[r.doc_id] = max(latest.get(r.doc_id, 0), r.doc_version)
+        return latest
+
+    @staticmethod
+    def merge_results(
+        results: List[SearchResult],
+        top_k: int,
+        score_threshold: float = 0.0,
+        latest_version: Optional[Dict[str, int]] = None,
+        by_keyword: bool = False,
+    ) -> List[SearchResult]:
+        """Merges per-shard hits: drops chunks from stale doc versions, dedups replicas by chunk_id, sorts, cuts to top_k.
+
+        Sorts by cosine `score` (threshold applies), or by `keyword_score` when `by_keyword` (no threshold).
+        `latest_version` lets hybrid retrieval judge staleness across both lists.
+        """
+        latest_version = latest_version or ScatterGatherEngine.latest_versions(results)
+
+        def key(r: SearchResult) -> float:
+            return (r.keyword_score or 0.0) if by_keyword else r.score
 
         best: Dict[str, SearchResult] = {}
         holders: Dict[str, List[str]] = {}
         for r in results:
-            if r.doc_version < latest_version[r.doc_id] or r.score < score_threshold:
+            if r.doc_version < latest_version.get(r.doc_id, 0) or (not by_keyword and r.score < score_threshold):
                 continue
             holders.setdefault(r.chunk_id, []).append(r.shard_id)
             kept = best.get(r.chunk_id)
-            if kept is None or r.score > kept.score:
+            if kept is None or key(r) > key(kept):
                 best[r.chunk_id] = r
 
-        merged = sorted(best.values(), key=lambda x: x.score, reverse=True)[:top_k]
+        merged = sorted(best.values(), key=key, reverse=True)[:top_k]
         return [
             r.model_copy(update={"replica_shards": sorted(s for s in holders[r.chunk_id] if s and s != r.shard_id)})
             for r in merged
         ]
 
+    @staticmethod
+    def rrf_fuse(ranked_lists: List[List[SearchResult]], top_k: int, k: int = 60) -> List[SearchResult]:
+        """Reciprocal rank fusion: score(chunk) = sum over lists of 1 / (k + rank). Rank-based, so BM25 and cosine
+        scales (and per-shard BM25 statistics) never have to be compared directly."""
+        fused: Dict[str, float] = {}
+        first: Dict[str, SearchResult] = {}
+        keyword_scores: Dict[str, float] = {}
+        for ranked in ranked_lists:
+            for rank, r in enumerate(ranked, start=1):
+                fused[r.chunk_id] = fused.get(r.chunk_id, 0.0) + 1.0 / (k + rank)
+                first.setdefault(r.chunk_id, r)
+                if r.keyword_score is not None:
+                    keyword_scores[r.chunk_id] = r.keyword_score
+        order = sorted(fused, key=lambda c: fused[c], reverse=True)[:top_k]
+        return [
+            first[c].model_copy(update={"fused_score": round(fused[c], 6), "keyword_score": keyword_scores.get(c)})
+            for c in order
+        ]
+
+    @staticmethod
+    def _from_pb(item: vector_service_pb2.SearchResultItem, shard_id: str, keyword: bool = False) -> SearchResult:
+        return SearchResult(
+            chunk_id=item.chunk_id,
+            doc_id=item.doc_id,
+            text=item.text,
+            score=item.score,
+            keyword_score=item.keyword_score if keyword else None,
+            chunk_index=item.chunk_index,
+            metadata=json.loads(item.metadata_json) if item.metadata_json else {},
+            shard_id=shard_id,
+            doc_version=item.doc_version,
+        )
+
     async def execute_scatter_gather(
         self,
         query_vector: np.ndarray,
         shard_stubs: Dict[str, vector_service_pb2_grpc.VectorStoreServiceStub],
-        top_k: int = 5
+        top_k: int = 5,
+        query_text: str = "",
+        mode: str = "vector",
+        candidates: Optional[int] = None,
     ) -> Tuple[List[SearchResult], Dict[str, Any]]:
-        """Fans out SearchVector gRPC call to all active shard nodes concurrently, merges top-K, and handles timeouts gracefully."""
+        """Fans out SearchVector to all active shards concurrently, merges top-K, and handles timeouts gracefully.
+
+        mode="hybrid" (needs `query_text`): every shard also returns BM25 hits; each list is merged across shards,
+        then the two are fused with RRF. Each list is `candidates` deep (default max(top_k, HYBRID_CANDIDATES)).
+        """
         start_time = time.perf_counter()
+        hybrid = mode == "hybrid" and bool(query_text.strip())
+        depth = max(top_k, candidates or (config.HYBRID_CANDIDATES if hybrid else top_k))
         
         if not shard_stubs:
             logger.warning("ScatterGather: No active shard stubs available!")
@@ -60,7 +121,9 @@ class ScatterGatherEngine:
         req = vector_service_pb2.SearchRequest(
             shard_id="coordinator_fanout",
             query_vector=query_vector.tolist(),
-            top_k=top_k
+            top_k=depth,
+            query_text=query_text if hybrid else "",
+            mode="hybrid" if hybrid else "vector",
         )
 
         async def _query_single_shard(shard_id: str, stub: vector_service_pb2_grpc.VectorStoreServiceStub):
@@ -90,6 +153,7 @@ class ScatterGatherEngine:
         results_from_shards = await asyncio.gather(*tasks, return_exceptions=True)
 
         all_retrieved_results: List[SearchResult] = []
+        keyword_results: List[SearchResult] = []
         shard_metrics: Dict[str, Any] = {}
         is_degraded = False
         errors_list = []
@@ -112,30 +176,25 @@ class ScatterGatherEngine:
                     "items_retrieved": 0
                 }
             elif response:
-                shard_items = []
-                for pb_item in response.results:
-                    meta = json.loads(pb_item.metadata_json) if pb_item.metadata_json else {}
-                    sr = SearchResult(
-                        chunk_id=pb_item.chunk_id,
-                        doc_id=pb_item.doc_id,
-                        text=pb_item.text,
-                        score=pb_item.score,
-                        chunk_index=pb_item.chunk_index,
-                        metadata=meta,
-                        shard_id=shard_id,
-                        doc_version=pb_item.doc_version
-                    )
-                    shard_items.append(sr)
-                    all_retrieved_results.append(sr)
+                shard_items = [self._from_pb(p, shard_id) for p in response.results]
+                shard_keyword = [self._from_pb(p, shard_id, keyword=True) for p in response.keyword_results]
+                all_retrieved_results.extend(shard_items)
+                keyword_results.extend(shard_keyword)
 
                 shard_metrics[shard_id] = {
                     "status": "success",
                     "latency_ms": round(response.latency_ms or duration_ms, 2),
-                    "items_retrieved": len(shard_items)
+                    "items_retrieved": len(shard_items) + len(shard_keyword),
                 }
 
-        # Global merge: replicas return the same chunk, so dedup before re-ranking by cosine score
-        top_k_merged = self.merge_results(all_retrieved_results, top_k, self.score_threshold)
+        # Global merge: replicas return the same chunk, so dedup before re-ranking
+        if hybrid:
+            latest = self.latest_versions(all_retrieved_results + keyword_results)
+            vector_ranked = self.merge_results(all_retrieved_results, depth, self.score_threshold, latest)
+            keyword_ranked = self.merge_results(keyword_results, depth, latest_version=latest, by_keyword=True)
+            top_k_merged = self.rrf_fuse([vector_ranked, keyword_ranked], top_k, k=config.RRF_K)
+        else:
+            top_k_merged = self.merge_results(all_retrieved_results, top_k, self.score_threshold)
 
         total_elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
@@ -143,7 +202,8 @@ class ScatterGatherEngine:
             "total_scatter_latency_ms": round(total_elapsed_ms, 2),
             "shards_queried": len(shard_stubs),
             "shards_successful": sum(1 for m in shard_metrics.values() if m.get("status") == "success"),
-            "candidates_retrieved": len(all_retrieved_results),
+            "candidates_retrieved": len(all_retrieved_results) + len(keyword_results),
+            "retrieval_mode": "hybrid" if hybrid else "vector",
             "unique_results": len(top_k_merged),
             "degraded": is_degraded,
             "errors": errors_list,

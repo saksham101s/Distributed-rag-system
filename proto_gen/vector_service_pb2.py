@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14vector_service.proto\x12\x0evector_service\"\xad\x01\n\x0bVectorChunk\x12\x10\n\x08\x63hunk_id\x18\x01 \x01(\t\x12\x0e\n\x06\x64oc_id\x18\x02 \x01(\t\x12\x0c\n\x04text\x18\x03 \x01(\t\x12\x13\n\x0b\x63hunk_index\x18\x04 \x01(\x05\x12\x15\n\rmetadata_json\x18\x05 \x01(\t\x12\x11\n\tembedding\x18\x06 \x03(\x02\x12\x13\n\x0b\x64oc_version\x18\x07 \x01(\x03\x12\x1a\n\x12replication_factor\x18\x08 \x01(\x05\"m\n\x13IngestVectorRequest\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12+\n\x06\x63hunks\x18\x02 \x03(\x0b\x32\x1b.vector_service.VectorChunk\x12\x17\n\x0fis_replica_sync\x18\x03 \x01(\x08\"P\n\x14IngestVectorResponse\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x16\n\x0einserted_count\x18\x02 \x01(\x05\x12\x0f\n\x07message\x18\x03 \x01(\t\"F\n\rSearchRequest\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12\x14\n\x0cquery_vector\x18\x02 \x03(\x02\x12\r\n\x05top_k\x18\x03 \x01(\x05\"\xa4\x01\n\x10SearchResultItem\x12\x10\n\x08\x63hunk_id\x18\x01 \x01(\t\x12\x0e\n\x06\x64oc_id\x18\x02 \x01(\t\x12\x0c\n\x04text\x18\x03 \x01(\t\x12\r\n\x05score\x18\x04 \x01(\x02\x12\x13\n\x0b\x63hunk_index\x18\x05 \x01(\x05\x12\x15\n\rmetadata_json\x18\x06 \x01(\t\x12\x10\n\x08shard_id\x18\x07 \x01(\t\x12\x13\n\x0b\x64oc_version\x18\x08 \x01(\x03\"i\n\x0eSearchResponse\x12\x31\n\x07results\x18\x01 \x03(\x0b\x32 .vector_service.SearchResultItem\x12\x10\n\x08shard_id\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\x02\"\'\n\x12HealthCheckRequest\x12\x11\n\tclient_id\x18\x01 \x01(\t\"f\n\x13HealthCheckResponse\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12\x0f\n\x07healthy\x18\x02 \x01(\x08\x12\x14\n\x0cvector_count\x18\x03 \x01(\x05\x12\x16\n\x0euptime_seconds\x18\x04 \x01(\x02\">\n\x15\x44\x65leteDocumentRequest\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x15\n\rbelow_version\x18\x02 \x01(\x03\"/\n\x16\x44\x65leteDocumentResponse\x12\x15\n\rdeleted_count\x18\x01 \x01(\x05\"\x16\n\x14ListDocumentsRequest\"~\n\x0f\x44ocumentSummary\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x13\n\x0b\x64oc_version\x18\x02 \x01(\x03\x12\x13\n\x0b\x63hunk_count\x18\x03 \x01(\x05\x12\x1a\n\x12replication_factor\x18\x04 \x01(\x05\x12\x15\n\rmetadata_json\x18\x05 \x01(\t\"K\n\x15ListDocumentsResponse\x12\x32\n\tdocuments\x18\x01 \x03(\x0b\x32\x1f.vector_service.DocumentSummary\"?\n\x14\x46\x65tchDocumentRequest\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x17\n\x0fomit_embeddings\x18\x02 \x01(\x08\"D\n\x15\x46\x65tchDocumentResponse\x12+\n\x06\x63hunks\x18\x01 \x03(\x0b\x32\x1b.vector_service.VectorChunk\"0\n\x0c\x46\x61ultRequest\x12\x0c\n\x04mode\x18\x01 \x01(\t\x12\x12\n\nlatency_ms\x18\x02 \x01(\x05\"G\n\rFaultResponse\x12\x0c\n\x04mode\x18\x01 \x01(\t\x12\x12\n\nlatency_ms\x18\x02 \x01(\x05\x12\x14\n\x0cvector_count\x18\x03 \x01(\x05\x32\xfc\x04\n\x12VectorStoreService\x12Y\n\x0cIngestVector\x12#.vector_service.IngestVectorRequest\x1a$.vector_service.IngestVectorResponse\x12M\n\x0cSearchVector\x12\x1d.vector_service.SearchRequest\x1a\x1e.vector_service.SearchResponse\x12V\n\x0bHealthCheck\x12\".vector_service.HealthCheckRequest\x1a#.vector_service.HealthCheckResponse\x12_\n\x0e\x44\x65leteDocument\x12%.vector_service.DeleteDocumentRequest\x1a&.vector_service.DeleteDocumentResponse\x12\\\n\rListDocuments\x12$.vector_service.ListDocumentsRequest\x1a%.vector_service.ListDocumentsResponse\x12\\\n\rFetchDocument\x12$.vector_service.FetchDocumentRequest\x1a%.vector_service.FetchDocumentResponse\x12G\n\x08SetFault\x12\x1c.vector_service.FaultRequest\x1a\x1d.vector_service.FaultResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14vector_service.proto\x12\x0evector_service\"\xad\x01\n\x0bVectorChunk\x12\x10\n\x08\x63hunk_id\x18\x01 \x01(\t\x12\x0e\n\x06\x64oc_id\x18\x02 \x01(\t\x12\x0c\n\x04text\x18\x03 \x01(\t\x12\x13\n\x0b\x63hunk_index\x18\x04 \x01(\x05\x12\x15\n\rmetadata_json\x18\x05 \x01(\t\x12\x11\n\tembedding\x18\x06 \x03(\x02\x12\x13\n\x0b\x64oc_version\x18\x07 \x01(\x03\x12\x1a\n\x12replication_factor\x18\x08 \x01(\x05\"m\n\x13IngestVectorRequest\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12+\n\x06\x63hunks\x18\x02 \x03(\x0b\x32\x1b.vector_service.VectorChunk\x12\x17\n\x0fis_replica_sync\x18\x03 \x01(\x08\"P\n\x14IngestVectorResponse\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x16\n\x0einserted_count\x18\x02 \x01(\x05\x12\x0f\n\x07message\x18\x03 \x01(\t\"h\n\rSearchRequest\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12\x14\n\x0cquery_vector\x18\x02 \x03(\x02\x12\r\n\x05top_k\x18\x03 \x01(\x05\x12\x12\n\nquery_text\x18\x04 \x01(\t\x12\x0c\n\x04mode\x18\x05 \x01(\t\"\xbb\x01\n\x10SearchResultItem\x12\x10\n\x08\x63hunk_id\x18\x01 \x01(\t\x12\x0e\n\x06\x64oc_id\x18\x02 \x01(\t\x12\x0c\n\x04text\x18\x03 \x01(\t\x12\r\n\x05score\x18\x04 \x01(\x02\x12\x13\n\x0b\x63hunk_index\x18\x05 \x01(\x05\x12\x15\n\rmetadata_json\x18\x06 \x01(\t\x12\x10\n\x08shard_id\x18\x07 \x01(\t\x12\x13\n\x0b\x64oc_version\x18\x08 \x01(\x03\x12\x15\n\rkeyword_score\x18\t \x01(\x02\"\xa4\x01\n\x0eSearchResponse\x12\x31\n\x07results\x18\x01 \x03(\x0b\x32 .vector_service.SearchResultItem\x12\x10\n\x08shard_id\x18\x02 \x01(\t\x12\x12\n\nlatency_ms\x18\x03 \x01(\x02\x12\x39\n\x0fkeyword_results\x18\x04 \x03(\x0b\x32 .vector_service.SearchResultItem\"\'\n\x12HealthCheckRequest\x12\x11\n\tclient_id\x18\x01 \x01(\t\"f\n\x13HealthCheckResponse\x12\x10\n\x08shard_id\x18\x01 \x01(\t\x12\x0f\n\x07healthy\x18\x02 \x01(\x08\x12\x14\n\x0cvector_count\x18\x03 \x01(\x05\x12\x16\n\x0euptime_seconds\x18\x04 \x01(\x02\">\n\x15\x44\x65leteDocumentRequest\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x15\n\rbelow_version\x18\x02 \x01(\x03\"/\n\x16\x44\x65leteDocumentResponse\x12\x15\n\rdeleted_count\x18\x01 \x01(\x05\"\x16\n\x14ListDocumentsRequest\"~\n\x0f\x44ocumentSummary\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x13\n\x0b\x64oc_version\x18\x02 \x01(\x03\x12\x13\n\x0b\x63hunk_count\x18\x03 \x01(\x05\x12\x1a\n\x12replication_factor\x18\x04 \x01(\x05\x12\x15\n\rmetadata_json\x18\x05 \x01(\t\"K\n\x15ListDocumentsResponse\x12\x32\n\tdocuments\x18\x01 \x03(\x0b\x32\x1f.vector_service.DocumentSummary\"?\n\x14\x46\x65tchDocumentRequest\x12\x0e\n\x06\x64oc_id\x18\x01 \x01(\t\x12\x17\n\x0fomit_embeddings\x18\x02 \x01(\x08\"D\n\x15\x46\x65tchDocumentResponse\x12+\n\x06\x63hunks\x18\x01 \x03(\x0b\x32\x1b.vector_service.VectorChunk\"0\n\x0c\x46\x61ultRequest\x12\x0c\n\x04mode\x18\x01 \x01(\t\x12\x12\n\nlatency_ms\x18\x02 \x01(\x05\"G\n\rFaultResponse\x12\x0c\n\x04mode\x18\x01 \x01(\t\x12\x12\n\nlatency_ms\x18\x02 \x01(\x05\x12\x14\n\x0cvector_count\x18\x03 \x01(\x05\x32\xfc\x04\n\x12VectorStoreService\x12Y\n\x0cIngestVector\x12#.vector_service.IngestVectorRequest\x1a$.vector_service.IngestVectorResponse\x12M\n\x0cSearchVector\x12\x1d.vector_service.SearchRequest\x1a\x1e.vector_service.SearchResponse\x12V\n\x0bHealthCheck\x12\".vector_service.HealthCheckRequest\x1a#.vector_service.HealthCheckResponse\x12_\n\x0e\x44\x65leteDocument\x12%.vector_service.DeleteDocumentRequest\x1a&.vector_service.DeleteDocumentResponse\x12\\\n\rListDocuments\x12$.vector_service.ListDocumentsRequest\x1a%.vector_service.ListDocumentsResponse\x12\\\n\rFetchDocument\x12$.vector_service.FetchDocumentRequest\x1a%.vector_service.FetchDocumentResponse\x12G\n\x08SetFault\x12\x1c.vector_service.FaultRequest\x1a\x1d.vector_service.FaultResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -38,33 +38,33 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_INGESTVECTORRESPONSE']._serialized_start=327
   _globals['_INGESTVECTORRESPONSE']._serialized_end=407
   _globals['_SEARCHREQUEST']._serialized_start=409
-  _globals['_SEARCHREQUEST']._serialized_end=479
-  _globals['_SEARCHRESULTITEM']._serialized_start=482
-  _globals['_SEARCHRESULTITEM']._serialized_end=646
-  _globals['_SEARCHRESPONSE']._serialized_start=648
-  _globals['_SEARCHRESPONSE']._serialized_end=753
-  _globals['_HEALTHCHECKREQUEST']._serialized_start=755
-  _globals['_HEALTHCHECKREQUEST']._serialized_end=794
-  _globals['_HEALTHCHECKRESPONSE']._serialized_start=796
-  _globals['_HEALTHCHECKRESPONSE']._serialized_end=898
-  _globals['_DELETEDOCUMENTREQUEST']._serialized_start=900
-  _globals['_DELETEDOCUMENTREQUEST']._serialized_end=962
-  _globals['_DELETEDOCUMENTRESPONSE']._serialized_start=964
-  _globals['_DELETEDOCUMENTRESPONSE']._serialized_end=1011
-  _globals['_LISTDOCUMENTSREQUEST']._serialized_start=1013
-  _globals['_LISTDOCUMENTSREQUEST']._serialized_end=1035
-  _globals['_DOCUMENTSUMMARY']._serialized_start=1037
-  _globals['_DOCUMENTSUMMARY']._serialized_end=1163
-  _globals['_LISTDOCUMENTSRESPONSE']._serialized_start=1165
-  _globals['_LISTDOCUMENTSRESPONSE']._serialized_end=1240
-  _globals['_FETCHDOCUMENTREQUEST']._serialized_start=1242
-  _globals['_FETCHDOCUMENTREQUEST']._serialized_end=1305
-  _globals['_FETCHDOCUMENTRESPONSE']._serialized_start=1307
-  _globals['_FETCHDOCUMENTRESPONSE']._serialized_end=1375
-  _globals['_FAULTREQUEST']._serialized_start=1377
-  _globals['_FAULTREQUEST']._serialized_end=1425
-  _globals['_FAULTRESPONSE']._serialized_start=1427
-  _globals['_FAULTRESPONSE']._serialized_end=1498
-  _globals['_VECTORSTORESERVICE']._serialized_start=1501
-  _globals['_VECTORSTORESERVICE']._serialized_end=2137
+  _globals['_SEARCHREQUEST']._serialized_end=513
+  _globals['_SEARCHRESULTITEM']._serialized_start=516
+  _globals['_SEARCHRESULTITEM']._serialized_end=703
+  _globals['_SEARCHRESPONSE']._serialized_start=706
+  _globals['_SEARCHRESPONSE']._serialized_end=870
+  _globals['_HEALTHCHECKREQUEST']._serialized_start=872
+  _globals['_HEALTHCHECKREQUEST']._serialized_end=911
+  _globals['_HEALTHCHECKRESPONSE']._serialized_start=913
+  _globals['_HEALTHCHECKRESPONSE']._serialized_end=1015
+  _globals['_DELETEDOCUMENTREQUEST']._serialized_start=1017
+  _globals['_DELETEDOCUMENTREQUEST']._serialized_end=1079
+  _globals['_DELETEDOCUMENTRESPONSE']._serialized_start=1081
+  _globals['_DELETEDOCUMENTRESPONSE']._serialized_end=1128
+  _globals['_LISTDOCUMENTSREQUEST']._serialized_start=1130
+  _globals['_LISTDOCUMENTSREQUEST']._serialized_end=1152
+  _globals['_DOCUMENTSUMMARY']._serialized_start=1154
+  _globals['_DOCUMENTSUMMARY']._serialized_end=1280
+  _globals['_LISTDOCUMENTSRESPONSE']._serialized_start=1282
+  _globals['_LISTDOCUMENTSRESPONSE']._serialized_end=1357
+  _globals['_FETCHDOCUMENTREQUEST']._serialized_start=1359
+  _globals['_FETCHDOCUMENTREQUEST']._serialized_end=1422
+  _globals['_FETCHDOCUMENTRESPONSE']._serialized_start=1424
+  _globals['_FETCHDOCUMENTRESPONSE']._serialized_end=1492
+  _globals['_FAULTREQUEST']._serialized_start=1494
+  _globals['_FAULTREQUEST']._serialized_end=1542
+  _globals['_FAULTRESPONSE']._serialized_start=1544
+  _globals['_FAULTRESPONSE']._serialized_end=1615
+  _globals['_VECTORSTORESERVICE']._serialized_start=1618
+  _globals['_VECTORSTORESERVICE']._serialized_end=2254
 # @@protoc_insertion_point(module_scope)

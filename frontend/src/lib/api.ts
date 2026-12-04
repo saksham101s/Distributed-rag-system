@@ -43,6 +43,10 @@ export interface Source {
   shard_id: string | null;
   /** Other shards that returned this same chunk (replicas); the merge kept one copy. */
   replica_shards?: string[];
+  /** BM25 score when the chunk was also a keyword hit (hybrid retrieval). */
+  keyword_score?: number | null;
+  /** Reciprocal-rank-fusion score (hybrid retrieval). */
+  fused_score?: number | null;
   metadata: Record<string, unknown>;
 }
 
@@ -61,6 +65,7 @@ export interface Telemetry {
   shards_registered?: number;
   candidates_retrieved: number;
   unique_results: number;
+  retrieval_mode?: "vector" | "hybrid";
   degraded: boolean;
   errors: string[];
   shard_metrics: Record<string, ShardMetric>;

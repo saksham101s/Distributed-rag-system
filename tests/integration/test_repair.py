@@ -120,3 +120,17 @@ async def test_repair_does_not_resurrect_deleted_doc(cluster):
         await asyncio.sleep(0.25)
     await coord.repair()
     assert _holders(servicers, "doc_grpc") == []
+
+
+async def test_hybrid_query_finds_exact_identifier_across_shards(cluster):
+    coord, _, _, _ = cluster
+    docs = dict(DOCS, doc_tls="The webhook ingress failed verification with error code TLS-HANDSHAKE-42 after rotation.")
+    for doc_id, text in docs.items():
+        await coord.ingest(doc_id, text, replication_factor=2)
+    stubs = await coord.get_active_stubs()
+    query = "TLS-HANDSHAKE-42"
+    results, telemetry = await coord.scatter_gather.execute_scatter_gather(
+        embeddings_engine.embed_text(query), stubs, top_k=3, query_text=query, mode="hybrid")
+    assert telemetry["retrieval_mode"] == "hybrid" and not telemetry["degraded"]
+    assert results[0].doc_id == "doc_tls" and results[0].keyword_score > 0 and results[0].fused_score
+    assert len({r.chunk_id for r in results}) == len(results)

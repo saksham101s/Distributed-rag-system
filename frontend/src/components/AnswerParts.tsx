@@ -50,6 +50,11 @@ export function SourceCard({ source, rank, highlighted, anchorId }: { source: So
             also on {source.replica_shards.join(", ")}
           </span>
         )}
+        {source.keyword_score != null && (
+          <span className="replica-note" title={`Matched the query's keywords (BM25 ${source.keyword_score.toFixed(2)})`}>
+            keyword match
+          </span>
+        )}
         <span className="score" title={`Cosine similarity ${source.score.toFixed(4)}`}>
           <span className="score-bar" aria-hidden>
             <span style={{ width: `${pct}%` }} />
@@ -105,6 +110,11 @@ export function TelemetryStrip({
           <span>
             {telemetry.candidates_retrieved} hits → {telemetry.unique_results} unique
           </span>
+          {telemetry.retrieval_mode && (
+            <span title={telemetry.retrieval_mode === "hybrid" ? "Vector + BM25 keyword search, fused by reciprocal rank" : "Vector search only"}>
+              {telemetry.retrieval_mode}
+            </span>
+          )}
           <span>scatter {formatMs(telemetry.total_scatter_latency_ms)}</span>
           {totalMs !== undefined && <span>total {formatMs(totalMs)}</span>}
           {provider && <span className="muted">{provider}</span>}

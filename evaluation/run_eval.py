@@ -37,7 +37,7 @@ from shared.embeddings import embeddings_engine  # noqa: E402
 
 logger = logging.getLogger("RetrievalEval")
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-MODES = ("vector",)
+MODES = ("vector", "hybrid")
 
 
 class EvalCluster:
@@ -100,7 +100,8 @@ async def retrieve(coord: CoordinatorState, queries: Dict[str, str], candidates:
     latencies: List[float] = []
     for qid, vec in zip(qids, vectors):
         start = time.perf_counter()
-        results, telemetry = await coord.scatter_gather.execute_scatter_gather(vec, stubs, top_k=candidates)
+        results, telemetry = await coord.scatter_gather.execute_scatter_gather(
+            vec, stubs, top_k=candidates, query_text=queries[qid], mode=mode, candidates=candidates)
         latencies.append((time.perf_counter() - start) * 1000)
         if telemetry.get("degraded"):
             raise RuntimeError(f"Query {qid} ran degraded: {telemetry.get('errors')}")

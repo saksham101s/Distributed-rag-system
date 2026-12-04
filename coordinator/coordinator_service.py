@@ -676,6 +676,11 @@ class IngestDocResponse(BaseModel):
 class DistributedQueryRequest(BaseModel):
     query: str
     top_k: int = Field(default=config.DEFAULT_TOP_K, ge=1, le=50)
+    mode: Optional[Literal["vector", "hybrid"]] = None  # default RETRIEVAL_MODE
+
+    @property
+    def retrieval_mode(self) -> str:
+        return self.mode or config.RETRIEVAL_MODE
 
 
 class DistributedQueryResponse(BaseModel):
@@ -728,19 +733,21 @@ def _format_sources(results: List[SearchResult]) -> List[Dict[str, Any]]:
             "score": round(r.score, 4),
             "shard_id": r.shard_id,
             "replica_shards": r.replica_shards,
+            "keyword_score": round(r.keyword_score, 4) if r.keyword_score is not None else None,
+            "fused_score": r.fused_score,
             "metadata": r.metadata
         }
         for r in results
     ]
 
 
-async def _retrieve(query: str, top_k: int) -> Tuple[List[SearchResult], Dict[str, Any]]:
-    """Embeds the query (off the event loop) and scatter-gathers it across the healthy shards."""
+async def _retrieve(query: str, top_k: int, mode: str = "vector") -> Tuple[List[SearchResult], Dict[str, Any]]:
+    """Embeds the query (off the event loop) and scatter-gathers it across the healthy shards (vector or hybrid)."""
     with span("embed_query"):
         query_vec = await asyncio.to_thread(embeddings_engine.embed_text, query)
     active_stubs = await coordinator.get_active_stubs()
     results, telemetry = await coordinator.scatter_gather.execute_scatter_gather(
-        query_vector=query_vec, shard_stubs=active_stubs, top_k=top_k
+        query_vector=query_vec, shard_stubs=active_stubs, top_k=top_k, query_text=query, mode=mode
     )
     # Shards already out of the ring aren't queried, so they don't count as "degraded"; report them separately
     telemetry["shards_registered"] = len(coordinator.nodes)
@@ -832,14 +839,14 @@ async def query_distributed_rag(req: DistributedQueryRequest):
 
     start_time = time.perf_counter()
 
-    cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k)
+    cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.retrieval_mode)
     if cached_res:
         RAG_CACHE_HITS.labels(status="hit").inc()
         cached_res["cached"] = True
         return DistributedQueryResponse(**cached_res)
     RAG_CACHE_HITS.labels(status="miss").inc()
 
-    merged_results, telemetry = await _retrieve(req.query, req.top_k)
+    merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode)
 
     # Blocking SDK call, so run it in a thread
     with span("llm_generate", provider=llm_generator.provider, chunks=len(merged_results)):
@@ -858,7 +865,7 @@ async def query_distributed_rag(req: DistributedQueryRequest):
 
     # Don't cache degraded answers: they may be missing results from a shard that is down
     if not telemetry.get("degraded"):
-        await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, response_dict)
+        await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, response_dict, req.retrieval_mode)
 
     return DistributedQueryResponse(**response_dict)
 
@@ -876,7 +883,7 @@ async def query_stream(req: DistributedQueryRequest):
     async def stream():
         start_time = time.perf_counter()
         try:
-            cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k)
+            cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.retrieval_mode)
             if cached_res:
                 RAG_CACHE_HITS.labels(status="hit").inc()
                 yield sse("retrieval", {"sources": cached_res["sources"], "telemetry": cached_res["telemetry"], "cached": True})
@@ -886,7 +893,7 @@ async def query_stream(req: DistributedQueryRequest):
                 return
             RAG_CACHE_HITS.labels(status="miss").inc()
 
-            merged_results, telemetry = await _retrieve(req.query, req.top_k)
+            merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode)
             sources = _format_sources(merged_results)
             yield sse("retrieval", {"sources": sources, "telemetry": telemetry, "cached": False})
 
@@ -933,7 +940,7 @@ async def query_stream(req: DistributedQueryRequest):
                 await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, {
                     "query": req.query, "answer": "".join(parts), "sources": sources, "telemetry": telemetry,
                     "provider_used": done.provider_used, "model_name": done.model_name, "cached": False,
-                })
+                }, req.retrieval_mode)
         except Exception as e:
             logger.error(f"Streaming query failed: {e}")
             yield sse("error", {"message": str(e)})

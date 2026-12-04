@@ -17,6 +17,11 @@ class SystemConfig(BaseModel):
     # Vector Search Configuration
     DEFAULT_TOP_K: int = int(os.getenv("DEFAULT_TOP_K", "5"))
     SCORE_THRESHOLD: float = float(os.getenv("SCORE_THRESHOLD", "0.0"))
+    # Retrieval: "vector" (FAISS only) or "hybrid" (FAISS + BM25 fused with reciprocal rank fusion)
+    RETRIEVAL_MODE: str = os.getenv("RETRIEVAL_MODE", "hybrid")
+    RRF_K: int = int(os.getenv("RRF_K", "60"))
+    # Per-list depth fetched from each shard before fusion (at least top_k)
+    HYBRID_CANDIDATES: int = int(os.getenv("HYBRID_CANDIDATES", "20"))
 
     # Distributed Architecture Configuration
     # Comma-separated "shard_id=host:port" list of shard nodes the coordinator manages
