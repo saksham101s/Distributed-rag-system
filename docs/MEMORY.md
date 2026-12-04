@@ -8,20 +8,24 @@
 - 2026-10-29: 24 of the original 26 known issues are fixed (#5 is only partly fixed, and #12 waits on the UI rework). Upserts, deletes, an anti-entropy repair loop, query dedup, tracing and Docker targets were added.
 - 2026-10-29 (later): **Phase A done** (backend for the new UI): document catalog/detail, file upload (.txt/.md/.pdf), streaming answers (SSE),
   a cluster event stream (SSE), and dev-only chaos endpoints.
-- UI rework done on branch `ui-rework`; the user committed it as `f25cd8c` + `6bf9cf4`. The follow-ups for issues 41-44 are uncommitted on top.
+- UI rework done on branch `ui-rework`; the user committed it as `f25cd8c` + `6bf9cf4`, and the 41-44 follow-ups as `8a67a87` (pushed to `origin/ui-rework`; not merged into `main`).
+- 2026-11-28: **Phase B written** on branch `phase-b-robustness` (off `ui-rework`): shard snapshots, tombstones + node registry in Redis, write quorum, runtime add/drain of shards. Uncommitted. **Verified 2026-11-30**: 42 pytest pass + chaos script passes.
 - UI follow-ups done (issues 41-44): optional `API_KEY` auth + sign-in screen, saved chat history, narrow-screen shard panel, component tests.
 - Tests: 30 pytest tests pass (19 before Phase A), plus 16 vitest tests in `frontend/` (`npm test`) (`python -m pytest`), plus the chaos script (`python tests/chaos/chaos_test.py`). An end-to-end HTTP smoke test (3 shard processes + uvicorn) also passed.
 - Git: the fixes are committed as `7a8c141` on branch `fix-known-issues` (off `main` @ `621471e`). Phase A work is **uncommitted**
   on branch `phase-a-ui-backend`, which branches from `fix-known-issues`. Nothing is pushed to `origin` (github.com/saksham101s/Distributed-rag-system).
   The parent folder `~/Documents/Distributed-rag-system/` is not a repo; the repo is the inner `Distributed-rag-system/`.
-- No system pip/venv on this machine (`python3` lacks ensurepip). Claude tested with a uv-made venv in its session scratchpad.
-  The user needs their own environment: e.g. `uv venv && uv pip install -r requirements.txt`.
+- Python env (2026-11-30): `~/Documents/Distributed-rag-system/.venv` (parent folder), made with `python3 -m venv --without-pip` and filled with
+  system pip: `python3 -m pip --python ../.venv/bin/python install --extra-index-url https://download.pytorch.org/whl/cpu torch -r requirements.txt`.
+  Run tests from the repo root with `../.venv/bin/python -m pytest tests/unit tests/integration`.
 
 ## User's plan
 - Goal (2026-10-29): "Fix the issues and also plan the next steps to improve the project, after that we will update the UI."
 - Order: (1) fix known issues ✅ → (2) the user chose **Phase A before the UI** ✅ → (3) UI rework ✅ (2026-10-29, branch `ui-rework`).
-- Phases B-E of the roadmap aren't scheduled yet.
+- 2026-11-28: user said "move to phase B and if everything goes correct then move to phase C". (4) Phase B (in progress) → (5) Phase C. D and E not scheduled.
 - Approach / constraints: _none given yet_.
+- 2026-11-30: the project is mainly a **portfolio / resume** piece. Agreed order: verify + commit Phase B → Phase C (retrieval quality), CI (GitHub Actions),
+  merge to `main` + refresh README, UI for add/drain shards (issue 49).
 
 ## Roadmap (proposed 2026-10-29; the user approved Phase A, the rest isn't decided yet)
 **Phase A: backend features the new UI needs** ✅ done 2026-10-29 (see ARCHITECTURE §3)
@@ -31,7 +35,7 @@
 4. File upload ingest (txt/md/pdf) with server-side text extraction.
 5. Dev-only chaos endpoints (pause/kill a shard) so the UI can demo failover live.
 
-**Phase B: robustness** (open issues 5, 27, 29)
+**Phase B: robustness** (issues 5, 27, 29) — written 2026-11-28, see ARCHITECTURE §5 Snapshots / Heartbeat
 6. Shard snapshots: `faiss.write_index` + doc metadata to a volume, on an interval and at shutdown; load at startup.
 7. Keep tombstones and node registry in Redis so a coordinator restart doesn't lose them.
 8. Configurable write quorum `W` (default 1). Return 502/`partial` when fewer than W shards ack.
@@ -70,6 +74,10 @@ live cluster topology (ring view, node health, vector counts, repair activity), 
 | 2026-10-29 | The coordinator serves `frontend/dist` at `/`; the Vite dev server proxies `/api` | One origin in both modes, no CORS setup, one port in Docker |
 | 2026-10-29 | Auth = one optional shared `API_KEY` (bearer or `X-API-Key`; `?api_key=` only for the SSE stream), empty by default | Closes the open-API gap without a user system; EventSource can't send headers. Users/roles stay out of scope for now |
 | 2026-10-29 | Chat history in localStorage (30 turns), saved only when a turn starts or ends | Survives reloads with no backend storage; not saving per token keeps streaming cheap |
+| 2026-11-28 | Snapshots = one `.npz` per shard (`faiss.serialize_index` + JSON metadata, no pickle), interval + shutdown, tmp+fsync+rename | Atomic, single file, no new deps; replicas + repair cover the interval window, so no WAL yet |
+| 2026-11-28 | Coordinator state in Redis hashes (`rag:tombstones`, `rag:nodes` as overrides on top of `SHARD_NODES`) with memory fallback | Reuses the existing Redis; overrides keep `SHARD_NODES` meaningful instead of Redis silently taking over |
+| 2026-11-28 | Write quorum W clamped to rf; 503 (nothing written) if fewer than W healthy targets, 502 (no rollback) if acks fall short | Don't write when the quorum is impossible; rolling back acked copies would race with repair |
+| 2026-11-28 | Added runtime `POST/DELETE /cluster/nodes` (drain = leave ring → repair → unregister) | A persisted "node registry" needs a way to change membership; drain reuses the repair loop |
 | 2026-10-29 | Proto regenerated with grpcio-tools 1.85 ⇒ requires grpcio ≥ 1.85, protobuf ≥ 7.35.1 | Generated code enforces these minimums at import |
 
 ## Session log
@@ -78,3 +86,5 @@ live cluster topology (ring view, node health, vector counts, repair activity), 
 - **2026-10-29 (later)**: User said "commit it, then do phase A before the UI". Committed the fixes as `7a8c141` on new branch `fix-known-issues` (not pushed). On branch `phase-a-ui-backend`: added `GET /documents` and `GET /documents/{id}`, `POST /documents/upload`, `POST /query/stream` (SSE), `GET /cluster/events` (SSE) with `coordinator/events.py`, `GET /chaos` and `POST /chaos/shards/{id}` with the shard `SetFault` RPC. Also `shared/text_extraction.py`, `LLMGenerator.stream_answer`, `ListDocuments.metadata_json`, `FetchDocument.omit_embeddings`, and new deps python-multipart and pypdf. 10 new tests (29 total pass). Real-process smoke test passed: upload, streaming, a client disconnecting mid-stream, the event stream during a chaos down/up cycle, and clean shutdown. Logged issues 37-40.
 - **2026-10-29 (UI)**: User said "yes" (commit Phase A, then the UI). Phase A was already committed and pushed by the user as `fc9b117`. New branch `ui-rework`: replaced `frontend/index.html` with a Vite + React + TS app (Ask with streaming, citations and per-shard telemetry; Documents with upload, paste, catalog, drawer and delete; Cluster with ring chart, shard cards and chaos controls, repair, and the live feed). Backend tweaks: `replica_shards` on sources (fixes issue 33), `telemetry.shards_registered`, the coordinator serves `frontend/dist` at `/`, and a Dockerfile `ui` stage. Checked in headless Chromium (Playwright in the scratchpad, not the repo): upload, paste, ask, take down → degraded query → recover, light/dark, 390px mobile. No console errors. 29 pytest + 5 vitest pass. Not committed yet. Logged issues 41-44.
 - **2026-10-29 (UI follow-ups)**: The user hit `ECONNREFUSED :8000` from the Vite proxy because the coordinator wasn't running (not a bug; explained how to start it). Then they asked to do issues 41-44. Added `API_KEY` config + `require_api_key` middleware (+ `test_api_key_auth`), `API_KEY` in docker-compose; frontend `lib/auth.ts`, `SignIn`, Sign out, `lib/chatHistory.ts` + Clear conversation, the slide-over shard panel below 960px, and component tests (jsdom + @testing-library/react; `src/test/helpers.ts`, `ChatView`/`AnswerParts`/`App` tests). 30 pytest + 16 vitest pass; tsc and the build are clean. A headless Chromium check with `API_KEY` set passed: wrong key rejected, sign in, ask, reload keeps the turn, 390px panel opens and closes, sign out. No page errors. Fixed the 390px top bar (hid the brand) and the toolbar wrap. Logged issue 45 (no e2e/CI). Not committed.
+- **2026-11-28**: User asked for an overview and next steps, then "move to phase B and if everything goes correct then move to phase C". New branch `phase-b-robustness`. Added `FAISSVectorStore.save/load` + dirty tracking, shard `snapshot_path`/`--snapshot-dir`, the snapshot loop and SIGTERM-safe shutdown, `coordinator/state_store.py` (Redis-backed tombstones + node registry, shared `connect_redis`), `WRITE_QUORUM`/`write_quorum`, `TOMBSTONE_TTL_SECONDS`, `POST/DELETE /cluster/nodes`, and compose volumes (+ Redis AOF). Tests: `tests/unit/test_persistence_units.py`, `tests/integration/test_robustness.py`, `tests/fakes.py`. Logged issues 46-50; resolved 5, 27, 29. The parent `.venv` is empty (no pip) and downloading uv was blocked, so the tests hadn't run when this entry was written.
+- **2026-11-30**: User asked for an overview, remaining work and upgrade ideas, then a Q&A. Answers: Claude sets up the env; next = Phase C, CI, merge to main + README, add/drain UI; goal = portfolio. Built the parent `.venv` with system pip (see Current status). Phase B verified: 42 pytest pass, chaos script passes. No code changes.

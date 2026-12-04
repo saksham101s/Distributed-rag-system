@@ -1,4 +1,6 @@
 import faiss
+import json
+import os
 import threading
 import logging
 from typing import List, Dict, Any, Optional, Set, Tuple
@@ -7,6 +9,8 @@ from pydantic import BaseModel
 from shared.document_processor import DocumentChunk
 
 logger = logging.getLogger("FAISSVectorStore")
+
+SNAPSHOT_FORMAT = 1
 
 
 class SearchResult(BaseModel):
@@ -52,6 +56,9 @@ class FAISSVectorStore:
         self.doc_to_ids: Dict[str, Set[int]] = {}
         self.docs: Dict[str, DocumentInfo] = {}
         self._next_id: int = 1
+        # Bumped on every change; a snapshot records the value it saved so unchanged stores aren't rewritten
+        self.mutations: int = 0
+        self.saved_mutations: int = 0
 
     def _check_vectors(self, embeddings: np.ndarray) -> np.ndarray:
         vecs = np.asarray(embeddings, dtype=np.float32)
@@ -87,6 +94,7 @@ class FAISSVectorStore:
                 info.chunk_count = len(self.doc_to_ids[chunk.doc_id])
 
             self.index.add_with_ids(vecs, np.array(assigned_ids, dtype=np.int64))
+            self.mutations += 1
             logger.info(f"[{self.shard_id}] Added {len(chunks)} vectors to FAISS index. Total count: {self.index.ntotal}")
             return assigned_ids
 
@@ -118,6 +126,7 @@ class FAISSVectorStore:
             info.replication_factor = replication_factor
             info.chunk_count = len(chunks)
             info.metadata = {k: v for k, v in (chunks[0].metadata if chunks else {}).items() if k != "chunk_index"}
+            self.mutations += 1
             return True
 
     def search(self, query_vector: np.ndarray, top_k: int = 5) -> List[SearchResult]:
@@ -172,6 +181,7 @@ class FAISSVectorStore:
             target_ids = list(self.doc_to_ids.pop(doc_id, set()))
             self._remove_ids(target_ids)
             self.docs.pop(doc_id, None)
+            self.mutations += 1
             if target_ids:
                 logger.info(f"[{self.shard_id}] Removed {len(target_ids)} vectors for doc_id {doc_id}")
             return len(target_ids)
@@ -205,3 +215,68 @@ class FAISSVectorStore:
             self.doc_to_ids.clear()
             self.docs.clear()
             self._next_id = 1
+            self.mutations += 1
+
+    @property
+    def dirty(self) -> bool:
+        """True if the store changed since the last save() / load()."""
+        return self.mutations != self.saved_mutations
+
+    def save(self, path: str) -> int:
+        """Atomically writes the index and its metadata to one `.npz` file at `path`. Returns the document count.
+
+        The index is serialized under the lock; the file is written to `path.tmp`, fsynced, then renamed over `path`,
+        so a crash mid-write leaves the previous snapshot intact.
+        """
+        with self._lock:
+            index_bytes = faiss.serialize_index(self.index)
+            meta = {
+                "format": SNAPSHOT_FORMAT,
+                "shard_id": self.shard_id,
+                "dim": self.dim,
+                "next_id": self._next_id,
+                "chunks": {str(i): c.model_dump(exclude={"embedding"}) for i, c in self.id_to_chunk.items()},
+                "docs": {d: info.model_dump() for d, info in self.docs.items()},
+            }
+            mutations = self.mutations
+        meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as f:
+            np.savez(f, index=index_bytes, meta=meta_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        self.saved_mutations = mutations
+        logger.info(f"[{self.shard_id}] Snapshot saved to {path}: {len(meta['docs'])} docs, {len(meta['chunks'])} vectors")
+        return len(meta["docs"])
+
+    def load(self, path: str) -> int:
+        """Replaces the store's contents with the snapshot at `path`. Returns the document count.
+
+        Raises ValueError if the snapshot is for a different dimension or is internally inconsistent.
+        """
+        with np.load(path, allow_pickle=False) as data:
+            index = faiss.deserialize_index(data["index"])
+            meta = json.loads(data["meta"].tobytes().decode("utf-8"))
+        if meta.get("format") != SNAPSHOT_FORMAT:
+            raise ValueError(f"Unsupported snapshot format {meta.get('format')}")
+        if meta["dim"] != self.dim or index.d != self.dim:
+            raise ValueError(f"Snapshot dimension {meta['dim']} does not match store dimension {self.dim}")
+        chunks = {int(i): DocumentChunk(**c) for i, c in meta["chunks"].items()}
+        if index.ntotal != len(chunks):
+            raise ValueError(f"Snapshot has {index.ntotal} vectors but {len(chunks)} chunk records")
+
+        with self._lock:
+            self.index = index
+            self.id_to_chunk = chunks
+            self.chunk_id_to_int = {c.chunk_id: i for i, c in chunks.items()}
+            self.doc_to_ids = {}
+            for i, c in chunks.items():
+                self.doc_to_ids.setdefault(c.doc_id, set()).add(i)
+            self.docs = {d: DocumentInfo(**info) for d, info in meta["docs"].items()}
+            self._next_id = max(meta["next_id"], max(chunks, default=0) + 1)
+            self.saved_mutations = self.mutations
+        logger.info(f"[{self.shard_id}] Snapshot loaded from {path}: {len(self.docs)} docs, {index.ntotal} vectors")
+        return len(self.docs)

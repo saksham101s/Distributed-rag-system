@@ -16,6 +16,7 @@ services:
       - REPLICATION_FACTOR=2
       - VIRTUAL_NODES=100
       - SHARD_TIMEOUT_SECONDS=1.5
+      - WRITE_QUORUM=${WRITE_QUORUM:-1}
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
       - API_KEY=${API_KEY:-}
     depends_on:
@@ -32,6 +33,11 @@ services:
     command: python shard_node/shard_service.py --shard-id shard_0 --port 50051
     environment:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
+      - SNAPSHOT_DIR=/data
+      - SNAPSHOT_INTERVAL_SECONDS=10
+    volumes:
+      - shard_0_data:/data
+    stop_grace_period: 15s
     ports:
       - "50051:50051"
 
@@ -43,6 +49,11 @@ services:
     command: python shard_node/shard_service.py --shard-id shard_1 --port 50052
     environment:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
+      - SNAPSHOT_DIR=/data
+      - SNAPSHOT_INTERVAL_SECONDS=10
+    volumes:
+      - shard_1_data:/data
+    stop_grace_period: 15s
     ports:
       - "50052:50052"
 
@@ -54,12 +65,21 @@ services:
     command: python shard_node/shard_service.py --shard-id shard_2 --port 50053
     environment:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
+      - SNAPSHOT_DIR=/data
+      - SNAPSHOT_INTERVAL_SECONDS=10
+    volumes:
+      - shard_2_data:/data
+    stop_grace_period: 15s
     ports:
       - "50053:50053"
 
   redis:
     image: redis:7-alpine
     container_name: rag_redis
+    # Append-only file so tombstones and the node registry survive a Redis restart
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
     ports:
       - "6379:6379"
 
@@ -70,3 +90,9 @@ services:
       - "9090:9090"
     volumes:
       - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml
+
+volumes:
+  shard_0_data:
+  shard_1_data:
+  shard_2_data:
+  redis_data:

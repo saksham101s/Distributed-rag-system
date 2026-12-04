@@ -9,7 +9,9 @@ import json
 import logging
 import argparse
 import asyncio
-from typing import Dict, List
+import signal
+import threading
+from typing import Dict, List, Optional
 
 import grpc
 import numpy as np
@@ -28,13 +30,40 @@ logger = logging.getLogger("ShardNodeService")
 class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
     """gRPC Servicer implementing vector storage and similarity search for a single shard."""
 
-    def __init__(self, shard_id: str, chaos_enabled: bool = config.CHAOS_ENABLED):
+    def __init__(self, shard_id: str, chaos_enabled: bool = config.CHAOS_ENABLED, snapshot_path: Optional[str] = None):
         self.shard_id = shard_id
         self.vector_store = FAISSVectorStore(dim=config.EMBEDDING_DIM, shard_id=shard_id)
         self.start_time = time.time()
         self.chaos_enabled = chaos_enabled
         self.fault_mode = "none"
         self.fault_latency_ms = 0
+        self.snapshot_path = snapshot_path
+        self._snapshot_lock = threading.Lock()
+        if snapshot_path:
+            self.load_snapshot()
+
+    def load_snapshot(self) -> int:
+        """Loads the snapshot file if there is one. A corrupt snapshot is moved aside and the shard starts empty."""
+        if not self.snapshot_path or not os.path.exists(self.snapshot_path):
+            logger.info(f"[{self.shard_id}] No snapshot at {self.snapshot_path}; starting empty.")
+            return 0
+        try:
+            return self.vector_store.load(self.snapshot_path)
+        except Exception as e:
+            broken = f"{self.snapshot_path}.corrupt-{int(time.time())}"
+            os.replace(self.snapshot_path, broken)
+            logger.error(f"[{self.shard_id}] Could not load snapshot ({e}); moved it to {broken} and starting empty.")
+            return 0
+
+    def save_snapshot(self, force: bool = False) -> bool:
+        """Writes a snapshot if snapshots are enabled and the store changed (or `force`). Thread-safe; blocking."""
+        if not self.snapshot_path:
+            return False
+        with self._snapshot_lock:
+            if not force and not self.vector_store.dirty:
+                return False
+            self.vector_store.save(self.snapshot_path)
+            return True
 
     async def _fault_gate(self, context):
         """Applies the injected fault (if any) before serving an RPC."""
@@ -196,30 +225,59 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
         )
 
 
-async def serve(shard_id: str, port: int):
-    """Starts gRPC AsyncIO server for the shard node."""
+async def _snapshot_loop(servicer: VectorStoreServicer, interval: float):
+    """Saves a snapshot every `interval` seconds when the index changed."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(servicer.save_snapshot)
+        except Exception as e:
+            logger.error(f"[{servicer.shard_id}] Snapshot failed: {e}")
+
+
+async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DIR):
+    """Starts the gRPC AsyncIO server for the shard node; on SIGINT/SIGTERM drains RPCs and writes a final snapshot."""
     setup_telemetry(config.TRACING_EXPORTER)
     instrument_grpc_server()
     server = grpc.aio.server()
-    servicer = VectorStoreServicer(shard_id=shard_id)
+    snapshot_path = os.path.join(snapshot_dir, f"{shard_id}.npz") if snapshot_dir else None
+    servicer = VectorStoreServicer(shard_id=shard_id, snapshot_path=snapshot_path)
     vector_service_pb2_grpc.add_VectorStoreServiceServicer_to_server(servicer, server)
 
     listen_addr = f"0.0.0.0:{port}"
     server.add_insecure_port(listen_addr)
-    logger.info(f"Starting gRPC Shard Node [{shard_id}] listening on {listen_addr}...")
-
+    logger.info(f"Starting gRPC Shard Node [{shard_id}] listening on {listen_addr} "
+                f"(snapshots: {snapshot_path or 'disabled'})...")
     await server.start()
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # e.g. Windows: fall back to Ctrl+C raising KeyboardInterrupt
+    snapshot_task = None
+    if snapshot_path and config.SNAPSHOT_INTERVAL_SECONDS > 0:
+        snapshot_task = asyncio.create_task(_snapshot_loop(servicer, config.SNAPSHOT_INTERVAL_SECONDS))
+
     try:
-        await server.wait_for_termination()
-    except asyncio.CancelledError:
+        await stop.wait()
+    finally:
         logger.info(f"Shutting down gRPC Shard Node [{shard_id}]...")
-        await server.stop(0)
+        if snapshot_task:
+            snapshot_task.cancel()
+        await server.stop(grace=2.0)
+        if snapshot_path:
+            await asyncio.to_thread(servicer.save_snapshot)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Distributed RAG gRPC Shard Node")
     parser.add_argument("--shard-id", type=str, default="shard_0", help="Unique identifier for this shard node")
     parser.add_argument("--port", type=int, default=50051, help="Port to listen for gRPC connections")
+    parser.add_argument("--snapshot-dir", type=str, default=config.SNAPSHOT_DIR,
+                        help="Directory for {shard_id}.npz snapshots (default: SNAPSHOT_DIR; empty = in-memory only)")
     args = parser.parse_args()
 
-    asyncio.run(serve(shard_id=args.shard_id, port=args.port))
+    asyncio.run(serve(shard_id=args.shard_id, port=args.port, snapshot_dir=args.snapshot_dir))

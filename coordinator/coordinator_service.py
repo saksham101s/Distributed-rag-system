@@ -36,6 +36,7 @@ from shared.telemetry import (
 from coordinator.scatter_gather import ScatterGatherEngine
 from coordinator.cache import QueryCache
 from coordinator.events import EventBus, sse
+from coordinator.state_store import StateStore, merge_node_registry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("CoordinatorService")
@@ -52,12 +53,21 @@ class IngestResult(BaseModel):
     target_shards: List[str]
     succeeded_shards: List[str]
     failed_shards: Dict[str, str]
+    write_quorum: int = 1
+
+
+def parse_address(address: str) -> Tuple[str, int]:
+    """'host:port' → (host, port). Raises ValueError on anything else."""
+    host, _, port = address.strip().rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError(f"Invalid shard address '{address}', expected host:port")
+    return host, int(port)
 
 
 class CoordinatorState:
     """Maintains gRPC channels, the consistent hash ring, the cache, node health and replica repair."""
 
-    def __init__(self):
+    def __init__(self, state_store: Optional[StateStore] = None):
         self.ring = ConsistentHashRing(virtual_nodes_per_node=config.VIRTUAL_NODES_PER_SHARD)
         self.doc_processor = DocumentProcessor(chunk_size=config.DEFAULT_CHUNK_SIZE, chunk_overlap=config.DEFAULT_CHUNK_OVERLAP)
         self.scatter_gather = ScatterGatherEngine(timeout_seconds=config.SHARD_TIMEOUT_SECONDS)
@@ -74,9 +84,32 @@ class CoordinatorState:
         self.events = EventBus()
         # shard_id -> last injected fault {"mode", "latency_ms"} (dev-only chaos endpoints)
         self.faults: Dict[str, Dict[str, Any]] = {}
+        # Durable tombstones + node registry (Redis, or memory). `tombstones` above is the in-process copy.
+        self.state = state_store or StateStore()
 
-    async def register_node(self, shard_id: str, host: str, port: int):
-        """Registers a shard node endpoint, creates its gRPC channel and adds it to the hash ring."""
+    async def _persist(self, fn, *args):
+        """Runs a blocking StateStore write in a thread; logs (doesn't raise) if Redis fails."""
+        try:
+            await asyncio.to_thread(fn, *args)
+        except Exception as e:
+            logger.error(f"State store write failed ({fn.__name__}): {e}")
+
+    async def load_state(self) -> Dict[str, str]:
+        """Loads tombstones and returns the effective node registry (SHARD_NODES + persisted runtime changes)."""
+        try:
+            self.tombstones.update(await asyncio.to_thread(self.state.load_tombstones))
+            overrides = await asyncio.to_thread(self.state.load_nodes)
+        except Exception as e:
+            logger.error(f"Could not load coordinator state ({e}); starting from SHARD_NODES only.")
+            overrides = {}
+        configured = {shard_id: f"{host}:{port}" for shard_id, host, port in config.shard_nodes()}
+        nodes = merge_node_registry(configured, overrides)
+        logger.info(f"Coordinator state ({self.state.backend}): {len(self.tombstones)} tombstones, nodes {sorted(nodes)}")
+        return nodes
+
+    async def register_node(self, shard_id: str, host: str, port: int, healthy: bool = True):
+        """Registers a shard node endpoint and creates its gRPC channel. With `healthy` it joins the ring right away;
+        otherwise it joins at the first heartbeat that reaches it."""
         async with self._lock:
             address = f"{host}:{port}"
             # Cap reconnect backoff so a restarted shard is noticed within a few heartbeats
@@ -92,12 +125,14 @@ class CoordinatorState:
                 "address": address,
                 "channel": channel,
                 "stub": vector_service_pb2_grpc.VectorStoreServiceStub(channel),
-                "healthy": True,
+                "healthy": healthy,
+                "draining": False,
                 "vector_count": 0,
                 "last_check": time.time(),
             }
-            self.ring.add_node(shard_id)
-            RAG_NODE_HEALTH.labels(shard_id=shard_id).set(1)
+            if healthy:
+                self.ring.add_node(shard_id)
+            RAG_NODE_HEALTH.labels(shard_id=shard_id).set(1 if healthy else 0)
             logger.info(f"Registered shard node [{shard_id}] at {address}")
 
     async def close(self):
@@ -126,11 +161,14 @@ class CoordinatorState:
         async with self._lock:
             for (shard_id, info), resp in zip(snapshot, responses):
                 info["last_check"] = time.time()
+                if self.nodes.get(shard_id) is not info:
+                    continue  # removed while we were probing
                 if resp is not None and resp.healthy:
                     if not info["healthy"]:
                         logger.info(f"HEARTBEAT: Shard node [{shard_id}] RECOVERED! Re-adding to hash ring.")
                         info["healthy"] = True
-                        self.ring.add_node(shard_id)
+                        if not info["draining"]:
+                            self.ring.add_node(shard_id)
                         changed = True
                         self.events.publish("node_up", {"shard_id": shard_id, "address": info["address"]})
                     info["vector_count"] = resp.vector_count
@@ -184,13 +222,23 @@ class CoordinatorState:
         text: str,
         metadata: Optional[Dict[str, Any]] = None,
         replication_factor: Optional[int] = None,
+        write_quorum: Optional[int] = None,
     ) -> IngestResult:
-        """Chunks, embeds and upserts a document on its ring-assigned shards, then drops older copies elsewhere."""
+        """Chunks, embeds and upserts a document on its ring-assigned shards, then drops older copies elsewhere.
+
+        `write_quorum` (default WRITE_QUORUM, clamped to the replication factor) is the number of acks the caller
+        needs. If fewer healthy target shards exist, nothing is written (503).
+        """
         rf = replication_factor or config.DEFAULT_REPLICATION_FACTOR
+        quorum = max(1, min(write_quorum or config.WRITE_QUORUM, rf))
         version = time.time_ns()
         target_shards = self.ring.get_nodes(doc_id, replication_factor=rf)
         if not target_shards:
             raise HTTPException(status_code=503, detail="No active shard nodes available in hash ring.")
+        if len(target_shards) < quorum:
+            raise HTTPException(status_code=503, detail=(
+                f"Write quorum {quorum} can't be met: only {len(target_shards)} healthy shard(s) available."
+            ))
 
         chunks = self.doc_processor.process_document(doc_id, text, metadata)
         with span("embed_batch", chunks=len(chunks)):
@@ -220,7 +268,8 @@ class CoordinatorState:
                 *(self._delete_on_shard(stubs[s], doc_id, below_version=version) for s in others),
                 return_exceptions=True,
             )
-            self.tombstones.pop(doc_id, None)
+            if self.tombstones.pop(doc_id, None) is not None:
+                await self._persist(self.state.clear_tombstones, doc_id)
             await asyncio.to_thread(self.cache.invalidate_all)
             RAG_DOCUMENTS_INGESTED.inc()
             self.events.publish("document_ingested", {
@@ -238,6 +287,7 @@ class CoordinatorState:
             target_shards=target_shards,
             succeeded_shards=succeeded,
             failed_shards=failed,
+            write_quorum=quorum,
         )
 
     async def _delete_on_shard(self, stub, doc_id: str, below_version: int = 0) -> int:
@@ -248,8 +298,9 @@ class CoordinatorState:
         return resp.deleted_count
 
     async def delete(self, doc_id: str) -> Dict[str, Any]:
-        """Deletes a document from every healthy shard and records a tombstone for shards that are down."""
+        """Deletes a document from every healthy shard and records a (persisted) tombstone for shards that are down."""
         self.tombstones[doc_id] = time.time_ns()
+        await self._persist(self.state.set_tombstone, doc_id, self.tombstones[doc_id])
         stubs = await self.get_active_stubs()
         results = await asyncio.gather(
             *(self._delete_on_shard(stub, doc_id) for stub in stubs.values()), return_exceptions=True
@@ -271,6 +322,7 @@ class CoordinatorState:
             start = time.perf_counter()
             stubs = await self.get_active_stubs()
             summary: Dict[str, Any] = {"copied": 0, "trimmed": 0, "tombstoned": 0, "errors": []}
+            await self._prune_tombstones()
             holders, list_errors = await self._collect_listings()
             summary["errors"].extend(f"list: {e}" for e in list_errors)
 
@@ -326,6 +378,66 @@ class CoordinatorState:
                 self.events.publish("repair_completed", summary)
             return summary
 
+    async def _prune_tombstones(self):
+        """Drops tombstones older than TOMBSTONE_TTL_SECONDS so the set doesn't grow forever."""
+        if config.TOMBSTONE_TTL_SECONDS <= 0:
+            return
+        cutoff = time.time_ns() - int(config.TOMBSTONE_TTL_SECONDS * 1e9)
+        expired = [d for d, v in self.tombstones.items() if v < cutoff]
+        for doc_id in expired:
+            del self.tombstones[doc_id]
+        if expired:
+            await self._persist(self.state.clear_tombstones, *expired)
+            logger.info(f"Pruned {len(expired)} expired tombstones")
+
+    async def add_node(self, shard_id: str, address: str) -> Dict[str, Any]:
+        """Adds a shard at runtime (persisted). It joins the ring once a heartbeat reaches it; repair then moves its share."""
+        try:
+            host, port = parse_address(address)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        if shard_id in self.nodes:
+            raise HTTPException(status_code=409, detail=f"Shard '{shard_id}' is already registered.")
+        await self.register_node(shard_id, host, port, healthy=False)
+        await self._persist(self.state.save_node, shard_id, f"{host}:{port}")
+        self.events.publish("node_added", {"shard_id": shard_id, "address": f"{host}:{port}"})
+        await self.check_node_health()
+        info = self.nodes[shard_id]
+        return {"shard_id": shard_id, "address": info["address"], "healthy": info["healthy"]}
+
+    async def remove_node(self, shard_id: str) -> Dict[str, Any]:
+        """Drains a shard out of the cluster (persisted): leaves the ring, repair copies its documents to their new
+        targets and trims them from it, then the shard is unregistered. A down shard is dropped right away."""
+        async with self._lock:
+            info = self.nodes.get(shard_id)
+            if info is None:
+                raise HTTPException(status_code=404, detail=f"Unknown shard '{shard_id}'")
+            info["draining"] = True
+            self.ring.remove_node(shard_id)
+        repair = await self.repair()
+        if info["healthy"]:
+            # Every doc it held should now be trimmed from it; if any remain, a copy failed and dropping it would lose data
+            try:
+                left = await asyncio.wait_for(
+                    info["stub"].ListDocuments(vector_service_pb2.ListDocumentsRequest()), timeout=config.SHARD_TIMEOUT_SECONDS,
+                )
+                remaining = len(left.documents)
+            except Exception:
+                remaining = 0  # went down mid-drain: its data is only reachable via other replicas anyway
+            if remaining:
+                raise HTTPException(status_code=409, detail={
+                    "message": f"Drain incomplete: '{shard_id}' still holds {remaining} document(s). It stays out of the ring; retry.",
+                    "repair": repair,
+                })
+        async with self._lock:
+            self.nodes.pop(shard_id, None)
+        self.faults.pop(shard_id, None)
+        await info["channel"].close()
+        RAG_NODE_HEALTH.labels(shard_id=shard_id).set(0)
+        await self._persist(self.state.mark_node_removed, shard_id)
+        self.events.publish("node_removed", {"shard_id": shard_id, "address": info["address"]})
+        return {"shard_id": shard_id, "removed": True, "repair": repair}
+
     def status_snapshot(self) -> Dict[str, Any]:
         """Cluster topology, health and ring share, as served by /cluster/status and the event stream."""
         ring_dist = self.ring.ring_distribution()
@@ -333,12 +445,16 @@ class CoordinatorState:
             "total_nodes": len(self.nodes),
             "healthy_nodes": sum(1 for n in self.nodes.values() if n["healthy"]),
             "replication_factor": config.DEFAULT_REPLICATION_FACTOR,
+            "write_quorum": max(1, min(config.WRITE_QUORUM, config.DEFAULT_REPLICATION_FACTOR)),
+            "state_backend": self.state.backend,
+            "tombstones": len(self.tombstones),
             "ring_distribution": ring_dist,
             "nodes": [
                 {
                     "shard_id": shard_id,
                     "address": info["address"],
                     "healthy": info["healthy"],
+                    "draining": info["draining"],
                     "vector_count": info["vector_count"],
                     "ring_share_pct": ring_dist.get(shard_id, 0.0),
                     "fault": self.faults.get(shard_id, {"mode": "none", "latency_ms": 0}),
@@ -481,8 +597,10 @@ async def _repair_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Registers the shard topology from SHARD_NODES and runs the heartbeat + repair loops."""
-    for shard_id, host, port in config.shard_nodes():
+    """Registers the shard topology (SHARD_NODES + persisted runtime changes), loads tombstones, and runs the
+    heartbeat + repair loops."""
+    for shard_id, address in (await coordinator.load_state()).items():
+        host, port = parse_address(address)
         await coordinator.register_node(shard_id, host, port)
     tasks = [asyncio.create_task(_heartbeat_loop()), asyncio.create_task(_repair_loop())]
     yield
@@ -541,6 +659,7 @@ class IngestDocRequest(BaseModel):
     text: str
     metadata: Optional[Dict[str, Any]] = None
     replication_factor: Optional[int] = Field(default=None, ge=1, le=16)
+    write_quorum: Optional[int] = Field(default=None, ge=1, le=16)
 
 
 class IngestDocResponse(BaseModel):
@@ -549,6 +668,7 @@ class IngestDocResponse(BaseModel):
     chunks_created: int
     target_shards: List[str]
     failed_shards: Dict[str, str]
+    write_quorum: int = 1
     status: str  # "success" | "partial"
     characters: Optional[int] = None  # set for file uploads: length of the extracted text
 
@@ -567,6 +687,11 @@ class DistributedQueryResponse(BaseModel):
     cached: bool = False
 
 
+class AddNodeRequest(BaseModel):
+    shard_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    address: str = Field(min_length=3, max_length=256, description="host:port of the shard's gRPC server")
+
+
 class FaultInjectionRequest(BaseModel):
     mode: Literal["none", "down", "slow", "wipe"]
     latency_ms: int = Field(default=0, ge=0, le=30000)
@@ -575,12 +700,20 @@ class FaultInjectionRequest(BaseModel):
 def _ingest_response(result: IngestResult, characters: Optional[int] = None) -> IngestDocResponse:
     if not result.succeeded_shards:
         raise HTTPException(status_code=502, detail={"message": "No target shard accepted the write.", "failed_shards": result.failed_shards})
+    if len(result.succeeded_shards) < result.write_quorum:
+        # Not rolled back: the acked copies stay and repair copies them to the other targets
+        raise HTTPException(status_code=502, detail={
+            "message": f"Write quorum not met: {len(result.succeeded_shards)} of {result.write_quorum} required acks.",
+            "doc_version": result.doc_version, "acked_shards": result.succeeded_shards,
+            "failed_shards": result.failed_shards, "write_quorum": result.write_quorum,
+        })
     return IngestDocResponse(
         doc_id=result.doc_id,
         doc_version=result.doc_version,
         chunks_created=result.chunks_created,
         target_shards=result.target_shards,
         failed_shards=result.failed_shards,
+        write_quorum=result.write_quorum,
         status="partial" if result.failed_shards else "success",
         characters=characters,
     )
@@ -624,7 +757,7 @@ async def ingest_document(req: IngestDocRequest):
     """Chunks, embeds and upserts a document onto its primary + replica shards (consistent hashing)."""
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Document text cannot be empty.")
-    result = await coordinator.ingest(req.doc_id, req.text, req.metadata, req.replication_factor)
+    result = await coordinator.ingest(req.doc_id, req.text, req.metadata, req.replication_factor, req.write_quorum)
     return _ingest_response(result)
 
 
@@ -633,6 +766,7 @@ async def upload_document(
     file: UploadFile = File(...),
     doc_id: Optional[str] = Form(default=None, max_length=256),
     replication_factor: Optional[int] = Form(default=None, ge=1, le=16),
+    write_quorum: Optional[int] = Form(default=None, ge=1, le=16),
     metadata: Optional[str] = Form(default=None, description="JSON object merged into the document metadata"),
 ):
     """Ingests an uploaded .txt/.md/.pdf file. doc_id defaults to a slug of the filename."""
@@ -662,7 +796,7 @@ async def upload_document(
         raise HTTPException(status_code=422, detail="No extractable text in file (a scanned PDF needs OCR first).")
 
     meta = {**extra, "source": "upload", "filename": file.filename, "content_type": file.content_type, "size_bytes": len(data)}
-    result = await coordinator.ingest(doc_id or doc_id_from_filename(file.filename or ""), text, meta, replication_factor)
+    result = await coordinator.ingest(doc_id or doc_id_from_filename(file.filename or ""), text, meta, replication_factor, write_quorum)
     return _ingest_response(result, characters=len(text))
 
 
@@ -847,6 +981,18 @@ async def cluster_events(request: Request):
 async def trigger_repair():
     """Runs an anti-entropy repair pass now and returns its summary."""
     return await coordinator.repair()
+
+
+@app.post("/api/v1/cluster/nodes")
+async def add_node(req: AddNodeRequest):
+    """Registers a new shard at runtime. It's persisted (Redis) so it survives a coordinator restart."""
+    return await coordinator.add_node(req.shard_id, req.address)
+
+
+@app.delete("/api/v1/cluster/nodes/{shard_id}")
+async def remove_node(shard_id: str):
+    """Drains a shard (moves its documents to the remaining shards) and unregisters it. Persisted."""
+    return await coordinator.remove_node(shard_id)
 
 
 @app.get("/api/v1/chaos")

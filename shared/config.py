@@ -29,6 +29,16 @@ class SystemConfig(BaseModel):
     HEARTBEAT_INTERVAL_SECONDS: float = float(os.getenv("HEARTBEAT_INTERVAL_SECONDS", "2.0"))
     # Periodic anti-entropy pass; membership changes also trigger one immediately. 0 disables the periodic pass.
     REPAIR_INTERVAL_SECONDS: float = float(os.getenv("REPAIR_INTERVAL_SECONDS", "30"))
+    # Minimum shard acks for an ingest to succeed (clamped to the replication factor). 1 = AP-leaning default.
+    WRITE_QUORUM: int = int(os.getenv("WRITE_QUORUM", "1"))
+    # Tombstones older than this are dropped by repair (a shard offline longer than this may resurrect a deleted doc)
+    TOMBSTONE_TTL_SECONDS: float = float(os.getenv("TOMBSTONE_TTL_SECONDS", str(7 * 24 * 3600)))
+
+    # Shard persistence: each shard snapshots to {SNAPSHOT_DIR}/{shard_id}.npz and reloads it at startup.
+    # Empty disables snapshots (in-memory only). Snapshots are written every SNAPSHOT_INTERVAL_SECONDS when
+    # something changed, and once more at shutdown.
+    SNAPSHOT_DIR: str = os.getenv("SNAPSHOT_DIR", "")
+    SNAPSHOT_INTERVAL_SECONDS: float = float(os.getenv("SNAPSHOT_INTERVAL_SECONDS", "10"))
 
     # LLM Provider Configuration ("mock", "gemini", "claude")
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "mock")

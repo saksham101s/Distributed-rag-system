@@ -7,12 +7,15 @@
 ## Open
 
 ### 🔴 Correctness / durability
-5. **No durability**: shard indexes are in process memory only. Repair refills a restarted shard from surviving
-   replicas, but if all N replicas of a doc go down, or the whole cluster restarts, that doc is gone. *(Partially fixed: re-replication done, persistence not.)*
-27. **Tombstones live in coordinator memory**: if the coordinator restarts while a shard that missed a delete is down,
-   repair will copy the deleted doc back when that shard returns.
-28. **Coordinator is a single point of failure**: ring, node health, tombstones and repair all live in one process.
-29. **No write quorum**: an ingest succeeds with 1 ack (`status: "partial"`). Until repair runs, that doc has a single copy.
+28. **Coordinator is a single point of failure**: serving, the ring, node health and repair all live in one process
+   (tombstones and node-registry changes are now in Redis, so a restart doesn't lose them).
+46. **Snapshot window**: a shard snapshots every `SNAPSHOT_INTERVAL_SECONDS` (10s). If it crashes, writes since the last snapshot exist only on
+   its replicas (repair copies them back). With `WRITE_QUORUM=1` and a doc whose only acked copy was on that shard, the doc is lost. No WAL.
+47. **Silent memory fallback for coordinator state**: if Redis is unreachable at startup, tombstones and the registry live in memory (shown as
+   `state_backend: "memory"` in `/cluster/status`) and there's no reconnect. Writes that fail later are only logged.
+48. **Tombstone TTL**: tombstones are pruned after `TOMBSTONE_TTL_SECONDS` (7 days); a shard offline longer than that, with snapshots, can bring a deleted doc back.
+49. **No UI for adding/draining shards** yet: `POST /cluster/nodes` and `DELETE /cluster/nodes/{id}` are API-only; the UI shows `node_added`/`node_removed` only as generic events (if at all).
+50. **Snapshots are full rewrites**: each save serializes the whole index under the store lock. Fine at demo scale; large shards need incremental saves.
 
 ### 🟡 Quality / performance
 30. **Repair lists every document on every pass**: O(total docs) per pass and per membership change. Fine for the demo; needs
@@ -29,6 +32,11 @@
 39. **Upload limits**: no OCR for scanned PDFs (they return 422), the whole file is read into memory (capped by `MAX_UPLOAD_MB`), and there's no `.docx`/HTML support.
 40. **Event history is in coordinator memory** (last 50 events) and is lost when the coordinator restarts (see 28).
 45. **No browser end-to-end tests in the repo or CI**: the Playwright flows Claude ran (sign in, ask, reload, mobile panel, chaos) live in its scratchpad only, and there is no CI workflow at all.
+
+## Resolved (2026-11-28, Phase B)
+5. Durability: shards snapshot to `SNAPSHOT_DIR/{shard_id}.npz` (interval + shutdown, atomic rename) and reload at startup; compose mounts a volume per shard. Remaining gap: 46.
+27. Tombstones are written through to Redis (`rag:tombstones`) and loaded at coordinator startup; pruned after a TTL (48).
+29. Configurable write quorum: `WRITE_QUORUM` / per-request `write_quorum` (clamped to rf); 503 if unreachable up front, 502 if acks fall short.
 
 ## Resolved (2026-10-29)
 1. Duplicate results: `ScatterGatherEngine.merge_results` dedups by `chunk_id` and drops stale doc versions.

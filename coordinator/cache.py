@@ -4,6 +4,7 @@ import logging
 import time
 from typing import Optional, Dict, Any, Tuple
 from shared.config import config
+from coordinator.state_store import connect_redis
 
 logger = logging.getLogger("QueryCache")
 
@@ -26,22 +27,8 @@ class QueryCache:
         self._init_redis()
 
     def _init_redis(self):
-        """Attempts to initialize Redis client; falls back to in-memory dict if Redis unavailable."""
-        try:
-            import redis
-            client = redis.Redis(
-                host=config.REDIS_HOST,
-                port=config.REDIS_PORT,
-                db=0,
-                socket_timeout=1.0,
-                decode_responses=True
-            )
-            client.ping()
-            self.redis_client = client
-            logger.info(f"QueryCache: Connected to Redis at {config.REDIS_HOST}:{config.REDIS_PORT}")
-        except Exception as e:
-            logger.warning(f"QueryCache: Redis unavailable ({e}). Using in-memory fallback cache.")
-            self.redis_client = None
+        """Connects to Redis; falls back to the in-memory dict if Redis is unavailable."""
+        self.redis_client = connect_redis("QueryCache")
 
     def _generation(self) -> int:
         if self.redis_client:
