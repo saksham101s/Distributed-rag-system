@@ -11,6 +11,7 @@ export interface NodeStatus {
   healthy: boolean;
   /** Leaving the cluster: out of the ring while repair moves its documents away. */
   draining?: boolean;
+  down_since?: number | null;
   vector_count: number;
   ring_share_pct: number;
   fault: { mode: FaultMode; latency_ms: number };
@@ -40,6 +41,7 @@ export interface ClusterStatus {
   chaos_enabled: boolean;
   write_quorum?: number;
   state_backend?: "redis" | "memory";
+  state_degraded?: boolean;
   coordinator_id?: string;
   /** True on the coordinator that holds the repair lease (always true without Redis). */
   repair_leader?: boolean;

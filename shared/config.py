@@ -68,7 +68,16 @@ class SystemConfig(BaseModel):
     # Empty disables snapshots (in-memory only). Snapshots are written every SNAPSHOT_INTERVAL_SECONDS when
     # something changed, and once more at shutdown.
     SNAPSHOT_DIR: str = os.getenv("SNAPSHOT_DIR", "")
-    SNAPSHOT_INTERVAL_SECONDS: float = float(os.getenv("SNAPSHOT_INTERVAL_SECONDS", "10"))
+    SNAPSHOT_INTERVAL_SECONDS: float = float(os.getenv("SNAPSHOT_INTERVAL_SECONDS", "30"))
+    # With snapshots on, every write is first appended to {SNAPSHOT_DIR}/{shard_id}.wal (fsynced unless WAL_FSYNC=false)
+    # and replayed after the snapshot at startup, so an acked write survives a crash. A WAL past WAL_MAX_MB triggers
+    # an early snapshot (which rotates it).
+    WAL_ENABLED: bool = os.getenv("WAL_ENABLED", "true").lower() in ("1", "true", "yes")
+    WAL_FSYNC: bool = os.getenv("WAL_FSYNC", "true").lower() in ("1", "true", "yes")
+    WAL_MAX_MB: float = float(os.getenv("WAL_MAX_MB", "64"))
+    # Local state (snapshot + WAL) whose last write is older than this is discarded at startup instead of loaded:
+    # deletes it missed may have had their tombstones pruned since. Repair refills the shard. Default = tombstone TTL.
+    SNAPSHOT_MAX_AGE_SECONDS: float = float(os.getenv("SNAPSHOT_MAX_AGE_SECONDS", os.getenv("TOMBSTONE_TTL_SECONDS", str(7 * 24 * 3600))))
 
     # LLM Provider Configuration ("mock", "gemini", "claude")
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "mock")

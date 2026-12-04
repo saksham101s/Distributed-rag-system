@@ -4,11 +4,14 @@ import json
 import logging
 import time
 from collections import deque
-from typing import Any, Deque, Dict, Optional, Set
+from typing import Any, Deque, Dict, List, Optional, Set
 
 from pydantic import BaseModel
 
 logger = logging.getLogger("ClusterEvents")
+
+# Every coordinator detects these itself from its own heartbeats, so they aren't shared (that would duplicate them)
+LOCAL_ONLY_EVENTS = frozenset({"cluster_status", "node_down", "node_up"})
 
 
 class ClusterEvent(BaseModel):
@@ -32,6 +35,9 @@ class EventBus:
 
     Each subscriber gets a bounded queue; a slow subscriber loses its oldest events instead of blocking publishers.
     The last `history_size` notable events (everything except periodic status snapshots) are kept for new subscribers.
+
+    With several coordinators, notable local events also go to an `outbox` that the coordinator pushes to the shared
+    store; events other coordinators pushed are re-published here with `remote=True` (so they aren't pushed back).
     """
 
     def __init__(self, history_size: int = 50, queue_size: int = 200):
@@ -39,6 +45,12 @@ class EventBus:
         self._subscribers: Set[asyncio.Queue] = set()
         self._queue_size = queue_size
         self.history: Deque[ClusterEvent] = deque(maxlen=history_size)
+        self.outbox: List[Dict[str, Any]] = []
+        self._outbox_limit = history_size
+
+    def take_outbox(self) -> List[Dict[str, Any]]:
+        out, self.outbox = self.outbox, []
+        return out
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=self._queue_size)
@@ -52,10 +64,15 @@ class EventBus:
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
-    def publish(self, event_type: str, data: Dict[str, Any]) -> ClusterEvent:
-        event = ClusterEvent(id=next(self._ids), type=event_type, timestamp=time.time(), data=data)
+    def publish(self, event_type: str, data: Dict[str, Any], timestamp: Optional[float] = None,
+                remote: bool = False, broadcast: bool = True) -> ClusterEvent:
+        event = ClusterEvent(id=next(self._ids), type=event_type, timestamp=timestamp or time.time(), data=data)
         if event_type != "cluster_status":
             self.history.append(event)
+            if not remote and event_type not in LOCAL_ONLY_EVENTS:
+                self.outbox = (self.outbox + [{"type": event_type, "timestamp": event.timestamp, "data": data}])[-self._outbox_limit:]
+        if not broadcast:
+            return event
         for queue in list(self._subscribers):
             if queue.full():
                 try:

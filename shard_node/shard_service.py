@@ -20,6 +20,7 @@ from proto_gen import vector_service_pb2, vector_service_pb2_grpc
 
 from shared.digest import bucket_digests, bucket_of
 from shared.faiss_store import FAISSVectorStore, SearchResult
+from shared.wal import WriteAheadLog, decode_vectors, encode_vectors
 from shared.document_processor import DocumentChunk
 from shared.config import config
 from shared.telemetry import setup_telemetry, instrument_grpc_server
@@ -31,7 +32,8 @@ logger = logging.getLogger("ShardNodeService")
 class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
     """gRPC Servicer implementing vector storage and similarity search for a single shard."""
 
-    def __init__(self, shard_id: str, chaos_enabled: bool = config.CHAOS_ENABLED, snapshot_path: Optional[str] = None):
+    def __init__(self, shard_id: str, chaos_enabled: bool = config.CHAOS_ENABLED, snapshot_path: Optional[str] = None,
+                 wal_enabled: bool = config.WAL_ENABLED):
         self.shard_id = shard_id
         self.vector_store = FAISSVectorStore(dim=config.EMBEDDING_DIM, shard_id=shard_id)
         self.start_time = time.time()
@@ -40,8 +42,15 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
         self.fault_latency_ms = 0
         self.snapshot_path = snapshot_path
         self._snapshot_lock = threading.Lock()
+        # Serializes "append to WAL, then apply" against snapshot capture + WAL rotation
+        self._write_lock = threading.Lock()
+        self.wal: Optional[WriteAheadLog] = None
+        self.last_write_at: Optional[float] = None
         if snapshot_path:
             self.load_snapshot()
+            if wal_enabled:
+                self.wal = WriteAheadLog(f"{os.path.splitext(snapshot_path)[0]}.wal", fsync=config.WAL_FSYNC)
+                self._replay_wal()
 
     def load_snapshot(self) -> int:
         """Loads the snapshot file if there is one. A corrupt snapshot is moved aside and the shard starts empty."""
@@ -56,15 +65,81 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
             logger.error(f"[{self.shard_id}] Could not load snapshot ({e}); moved it to {broken} and starting empty.")
             return 0
 
+    def _replay_wal(self) -> int:
+        """Re-applies WAL records newer than the snapshot. Discards all local state if its newest write is older than
+        SNAPSHOT_MAX_AGE_SECONDS (deletes it missed may no longer have tombstones)."""
+        records = list(self.wal.replay(after_seq=self.vector_store.wal_seq))
+        newest = max([self.vector_store.snapshot_saved_at or 0.0] + [r.get("ts", 0.0) for r in records])
+        if newest and config.SNAPSHOT_MAX_AGE_SECONDS > 0 and time.time() - newest > config.SNAPSHOT_MAX_AGE_SECONDS:
+            logger.warning(f"[{self.shard_id}] Local state is {(time.time() - newest) / 86400:.1f} days old "
+                           f"(> SNAPSHOT_MAX_AGE_SECONDS); discarding it. Repair will refill this shard.")
+            self.vector_store.clear()
+            self.wal.reset()
+            if os.path.exists(self.snapshot_path):
+                os.replace(self.snapshot_path, f"{self.snapshot_path}.stale-{int(time.time())}")
+            return 0
+        for record in records:
+            self._apply(record)
+        if records:
+            logger.info(f"[{self.shard_id}] Replayed {len(records)} WAL records after the snapshot "
+                        f"(now {len(self.vector_store.docs)} docs)")
+        return len(records)
+
+    def _apply(self, record: Dict) -> bool:
+        """Applies one WAL-shaped change to the store (used live and on replay)."""
+        op = record["op"]
+        if op == "upsert":
+            chunks = [DocumentChunk(**c) for c in record["chunks"]]
+            vecs = decode_vectors(record["vectors"], self.vector_store.dim) if chunks else None
+            applied = self.vector_store.upsert_document(record["doc_id"], chunks, vecs, version=record["version"],
+                                                        replication_factor=record["replication_factor"])
+        elif op == "delete":
+            applied = self.vector_store.delete_by_doc_id(record["doc_id"], below_version=record.get("below_version", 0)) > 0
+        elif op == "clear":
+            self.vector_store.clear()
+            applied = True
+        else:
+            raise ValueError(f"unknown WAL op {op!r}")
+        if "seq" in record:
+            self.vector_store.wal_seq = record["seq"]
+        return applied
+
+    def _write(self, record: Dict) -> bool:
+        """Logs (fsynced) then applies a change. Changes that wouldn't do anything aren't logged."""
+        with self._write_lock:
+            store = self.vector_store
+            current = store.docs.get(record.get("doc_id", ""))
+            if record["op"] == "upsert" and current is not None and record["version"] and current.version > record["version"]:
+                return False
+            if record["op"] == "delete" and (current is None or (record.get("below_version") and current.version >= record["below_version"])):
+                return False
+            if self.wal is not None:
+                record = {**record, "ts": time.time()}
+                record["seq"] = self.wal.append(record)
+            self.last_write_at = time.time()
+            return self._apply(record)
+
     def save_snapshot(self, force: bool = False) -> bool:
-        """Writes a snapshot if snapshots are enabled and the store changed (or `force`). Thread-safe; blocking."""
+        """Writes a snapshot if snapshots are enabled and the store changed (or `force`). Thread-safe; blocking.
+
+        The store is captured and the WAL rotated together under the write lock, so the snapshot holds exactly the
+        records up to its `wal_seq`; the rotated WAL is deleted only once the snapshot is on disk."""
         if not self.snapshot_path:
             return False
         with self._snapshot_lock:
             if not force and not self.vector_store.dirty:
                 return False
-            self.vector_store.save(self.snapshot_path)
+            with self._write_lock:
+                captured = self.vector_store.capture()
+                if self.wal is not None:
+                    self.wal.rotate()
+            self.vector_store.write_snapshot(self.snapshot_path, captured)
+            if self.wal is not None:
+                self.wal.purge_rotated(captured["meta"]["wal_seq"])
             return True
+
+    def wal_over_limit(self) -> bool:
+        return self.wal is not None and self.wal.bytes_written > config.WAL_MAX_MB * 1024 * 1024
 
     async def _fault_gate(self, context):
         """Applies the injected fault (if any) before serving an RPC."""
@@ -99,11 +174,11 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
                     for item in items
                 ]
                 vecs = np.array([list(item.embedding) for item in items], dtype=np.float32)
-                applied = self.vector_store.upsert_document(
-                    doc_id, chunks, vecs,
-                    version=items[0].doc_version,
-                    replication_factor=items[0].replication_factor,
-                )
+                applied = self._write({
+                    "op": "upsert", "doc_id": doc_id, "version": items[0].doc_version,
+                    "replication_factor": items[0].replication_factor,
+                    "chunks": [c.model_dump(exclude={"embedding"}) for c in chunks], "vectors": encode_vectors(vecs),
+                })
                 if applied:
                     inserted += len(chunks)
                 else:
@@ -177,7 +252,8 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
     async def DeleteDocument(self, request: vector_service_pb2.DeleteDocumentRequest, context) -> vector_service_pb2.DeleteDocumentResponse:
         """Removes every chunk of a document (optionally only if older than `below_version`)."""
         await self._fault_gate(context)
-        deleted = self.vector_store.delete_by_doc_id(request.doc_id, below_version=request.below_version)
+        before = len(self.vector_store.doc_to_ids.get(request.doc_id, ()))
+        deleted = before if self._write({"op": "delete", "doc_id": request.doc_id, "below_version": request.below_version}) else 0
         return vector_service_pb2.DeleteDocumentResponse(deleted_count=deleted)
 
     async def ListDocuments(self, request: vector_service_pb2.ListDocumentsRequest, context) -> vector_service_pb2.ListDocumentsResponse:
@@ -235,7 +311,7 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
         if mode not in ("none", "down", "slow", "wipe"):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"unknown fault mode '{mode}'")
         if mode == "wipe":
-            self.vector_store.clear()
+            self._write({"op": "clear"})  # logged, so a wipe survives a restart like a real data loss would
             self.start_time = time.time()
         else:
             self.fault_mode = mode
@@ -247,9 +323,13 @@ class VectorStoreServicer(vector_service_pb2_grpc.VectorStoreServiceServicer):
 
 
 async def _snapshot_loop(servicer: VectorStoreServicer, interval: float):
-    """Saves a snapshot every `interval` seconds when the index changed."""
+    """Saves a snapshot every `interval` seconds when the index changed, or sooner once the WAL passes WAL_MAX_MB."""
+    last = time.monotonic()
     while True:
-        await asyncio.sleep(interval)
+        await asyncio.sleep(min(interval, 1.0))
+        if time.monotonic() - last < interval and not servicer.wal_over_limit():
+            continue
+        last = time.monotonic()
         try:
             await asyncio.to_thread(servicer.save_snapshot)
         except Exception as e:
@@ -291,6 +371,8 @@ async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DI
         await server.stop(grace=2.0)
         if snapshot_path:
             await asyncio.to_thread(servicer.save_snapshot)
+        if servicer.wal is not None:
+            servicer.wal.close()
 
 
 if __name__ == "__main__":

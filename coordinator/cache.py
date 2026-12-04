@@ -21,6 +21,7 @@ class QueryCache:
     def __init__(self, ttl_seconds: int = config.CACHE_TTL_SECONDS):
         self.ttl_seconds = ttl_seconds
         self.redis_client = None
+        self._last_reconnect_attempt = 0.0
         # In-process fallback: key -> (expires_at, payload)
         self._memory_fallback: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._memory_generation = 0
@@ -29,6 +30,31 @@ class QueryCache:
     def _init_redis(self):
         """Connects to Redis; falls back to the in-memory dict if Redis is unavailable."""
         self.redis_client = connect_redis("QueryCache")
+
+    def _drop_redis(self, e: Exception):
+        """A Redis call failed: serve from memory until maybe_reconnect() gets it back."""
+        if self.redis_client is not None:
+            logger.error(f"QueryCache: Redis failed ({e}); caching in memory until it's back")
+            self.redis_client = None
+            self._memory_fallback.clear()
+
+    def maybe_reconnect(self, interval: float = 5.0) -> bool:
+        """Retries Redis (at most every `interval` s) while on the memory fallback. On reconnect the shared generation
+        is bumped, since invalidations by other coordinators during the outage weren't seen here."""
+        if self.redis_client is not None or time.time() - self._last_reconnect_attempt < interval:
+            return False
+        self._last_reconnect_attempt = time.time()
+        client = connect_redis("QueryCache", quiet=True)
+        if client is None:
+            return False
+        try:
+            client.incr(GENERATION_KEY)
+        except Exception:
+            return False
+        self.redis_client = client
+        self._memory_fallback.clear()
+        logger.info("QueryCache: Redis is back")
+        return True
 
     def _generation(self) -> int:
         if self.redis_client:
@@ -57,6 +83,7 @@ class QueryCache:
                         payload = None
         except Exception as e:
             logger.error(f"QueryCache GET error: {e}")
+            self._drop_redis(e)
             return None
 
         logger.info(f"QueryCache: {'HIT' if payload else 'MISS'} for query '{query[:30]}...'")
@@ -72,6 +99,7 @@ class QueryCache:
                 self._memory_fallback[key] = (time.time() + self.ttl_seconds, response_data)
         except Exception as e:
             logger.error(f"QueryCache SET error: {e}")
+            self._drop_redis(e)
 
     def invalidate_all(self):
         """Invalidates every cached answer (called when the document set changes)."""
@@ -85,3 +113,5 @@ class QueryCache:
             logger.info(f"QueryCache: invalidated (now generation {generation}).")
         except Exception as e:
             logger.error(f"QueryCache invalidation error: {e}")
+            self._drop_redis(e)
+            self._memory_generation += 1

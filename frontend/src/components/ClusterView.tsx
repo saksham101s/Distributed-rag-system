@@ -112,8 +112,10 @@ function ShardCard({ node, chaosEnabled, onError }: { node: NodeStatus; chaosEna
           <dd>{node.healthy ? `${node.ring_share_pct.toFixed(1)}%` : "–"}</dd>
         </div>
         <div>
-          <dt>Address</dt>
-          <dd className="mono">{node.address}</dd>
+          <dt>{!node.healthy && node.down_since ? "Down since" : "Address"}</dt>
+          <dd className={!node.healthy && node.down_since ? "" : "mono"} title={node.address}>
+            {!node.healthy && node.down_since ? timeAgo(node.down_since) : node.address}
+          </dd>
         </div>
       </dl>
       {node.fault.mode !== "none" && FAULT_LABEL[node.fault.mode] && (
@@ -257,7 +259,7 @@ export function describeEvent(e: FeedEvent): string {
     case "node_removed":
       return `${d.shard_id} was drained and removed`;
     case "leader_changed":
-      return d.leader ? `This coordinator now runs repair (${d.coordinator_id})` : `This coordinator handed repair to another one`;
+      return d.leader ? `Coordinator ${d.coordinator_id} took over repair` : `Coordinator ${d.coordinator_id} handed repair over`;
     case "document_ingested": {
       const failed = Object.keys(d.failed_shards ?? {});
       return `Ingested ${d.doc_id} (${d.chunks} chunk${d.chunks === 1 ? "" : "s"}) → ${(d.target_shards ?? []).join(", ")}${failed.length ? `, failed on ${failed.join(", ")}` : ""}`;
@@ -365,7 +367,8 @@ export function ClusterView({ status, events }: { status: ClusterStatus | null; 
               {status.coordinator_id.length > 22 ? `${status.coordinator_id.slice(0, 21)}…` : status.coordinator_id}
             </span>
             <span className="stat-help">
-              {status.repair_leader ? "repair leader" : "follower"} · state in {status.state_backend ?? "memory"}
+              {status.repair_leader ? "repair leader" : "follower"} ·{" "}
+              {status.state_degraded ? <span className="warn-text">Redis down, retrying</span> : `state in ${status.state_backend ?? "memory"}`}
             </span>
           </div>
         )}

@@ -1402,3 +1402,7 @@ textarea {
     padding-right: 6px;
   }
 }
+
+.warn-text {
+  color: var(--warn);
+}

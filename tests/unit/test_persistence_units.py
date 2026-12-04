@@ -110,3 +110,20 @@ def test_merge_node_registry():
     configured = {"shard_0": "h:1", "shard_1": "h:2"}
     overrides = {"shard_1": {"removed": True}, "shard_2": {"address": "h:3"}, "shard_0": {"address": "h:9"}}
     assert merge_node_registry(configured, overrides) == {"shard_0": "h:9", "shard_2": "h:3"}
+
+
+def test_query_cache_survives_redis_outage_and_reconnects(monkeypatch):
+    from coordinator import cache as cache_mod
+    from tests.fakes import DownRedis
+    redis = FakeRedis()
+    c = cache_mod.QueryCache(ttl_seconds=60)
+    c.redis_client = redis
+    c.set("q", 5, {"answer": "a"})
+    assert c.get("q", 5) == {"answer": "a"}
+    c.redis_client = DownRedis()
+    assert c.get("q", 5) is None            # failure → memory mode, no exception
+    c.set("q", 5, {"answer": "b"})
+    assert c.get("q", 5) == {"answer": "b"}
+    monkeypatch.setattr(cache_mod, "connect_redis", lambda *a, **k: redis)
+    assert c.maybe_reconnect(interval=0)
+    assert c.get("q", 5) is None            # generation bumped: entries cached before the outage are dropped

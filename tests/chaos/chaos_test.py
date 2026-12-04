@@ -6,7 +6,11 @@ import time
 import json
 import asyncio
 import logging
+import shutil
 import subprocess
+import tempfile
+
+import grpc
 
 from proto_gen import vector_service_pb2, vector_service_pb2_grpc
 from shared.embeddings import embeddings_engine
@@ -14,6 +18,9 @@ from coordinator.coordinator_service import CoordinatorState
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("ChaosTestRunner")
+
+
+DURABLE_PORT = 50154
 
 
 async def run_chaos_test():
@@ -156,6 +163,42 @@ async def run_chaos_test():
             expected = set(coord.ring.get_nodes(doc_id, replication_factor=2))
             assert placement.get(doc_id) == expected, f"{doc_id}: on {placement.get(doc_id)}, ring says {expected}"
         logger.info("✅ SUCCESS: every document is back on exactly its ring-assigned replicas.")
+
+        # 8. --- DURABILITY: SIGKILL A SHARD RIGHT AFTER AN ACKED WRITE (no snapshot yet) ---
+        # A standalone shard with a data dir and a snapshot interval far longer than the test: only the WAL can save it
+        data_dir = tempfile.mkdtemp(prefix="chaos-wal-")
+        durable_env = {**env, "SNAPSHOT_INTERVAL_SECONDS": "3600"}
+        cmd_d = [python_exe, shard_script, "--shard-id", "shard_d", "--port", str(DURABLE_PORT), "--snapshot-dir", data_dir]
+
+        async def start_durable():
+            processes["shard_d"] = subprocess.Popen(cmd_d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=durable_env)
+            channel = grpc.aio.insecure_channel(f"127.0.0.1:{DURABLE_PORT}")
+            stub = vector_service_pb2_grpc.VectorStoreServiceStub(channel)
+            for _ in range(40):
+                try:
+                    await stub.HealthCheck(vector_service_pb2.HealthCheckRequest(client_id="chaos"), timeout=1.0)
+                    return channel, stub
+                except Exception:
+                    await asyncio.sleep(0.5)
+            raise RuntimeError("durable shard didn't start")
+
+        channel, stub = await start_durable()
+        source = next(iter(stubs.values()))
+        doc = await source.FetchDocument(vector_service_pb2.FetchDocumentRequest(doc_id=test_docs[0][0]))
+        ack = await stub.IngestVector(vector_service_pb2.IngestVectorRequest(shard_id="shard_d", chunks=list(doc.chunks)))
+        assert ack.success and ack.inserted_count == len(doc.chunks)
+        logger.info("🔥 [CHAOS] SIGKILL shard_d right after it acked a write (no snapshot written)...")
+        processes["shard_d"].kill()
+        processes["shard_d"].wait()
+        await channel.close()
+        assert not any(f.endswith(".npz") for f in os.listdir(data_dir)), "a snapshot was written; the test proves nothing"
+
+        channel, stub = await start_durable()
+        listing = await stub.ListDocuments(vector_service_pb2.ListDocumentsRequest())
+        await channel.close()
+        assert [d.doc_id for d in listing.documents] == [test_docs[0][0]], f"lost the acked write: {listing.documents}"
+        logger.info("✅ SUCCESS: the acked write survived SIGKILL (replayed from the write-ahead log, no repair).")
+        shutil.rmtree(data_dir, ignore_errors=True)
 
     finally:
         # Cleanup processes

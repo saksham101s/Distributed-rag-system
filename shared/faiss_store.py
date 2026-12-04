@@ -2,6 +2,7 @@ import faiss
 import json
 import os
 import threading
+import time
 import logging
 from typing import List, Dict, Any, Optional, Set, Tuple
 import numpy as np
@@ -73,6 +74,9 @@ class FAISSVectorStore:
         # Bumped on every change; a snapshot records the value it saved so unchanged stores aren't rewritten
         self.mutations: int = 0
         self.saved_mutations: int = 0
+        # Last write-ahead-log record applied to this store (set by the shard), and the snapshot's save time on load
+        self.wal_seq: int = 0
+        self.snapshot_saved_at: Optional[float] = None
 
     def _new_index(self) -> faiss.Index:
         """Inner product on normalized vectors = cosine. IndexIDMap2 gives explicit ids and reconstruction by id."""
@@ -289,44 +293,54 @@ class FAISSVectorStore:
             self.bm25 = BM25Index()
             self._next_id = 1
             self.mutations += 1
+            self.snapshot_saved_at = None
 
     @property
     def dirty(self) -> bool:
         """True if the store changed since the last save() / load()."""
         return self.mutations != self.saved_mutations
 
-    def save(self, path: str) -> int:
-        """Atomically writes the index and its metadata to one `.npz` file at `path`. Returns the document count.
-
-        The index is serialized under the lock; the file is written to `path.tmp`, fsynced, then renamed over `path`,
-        so a crash mid-write leaves the previous snapshot intact.
-        """
+    def capture(self) -> Dict[str, Any]:
+        """Consistent in-memory copy of the store for a snapshot (taken under the lock; cheap compared with writing it)."""
         with self._lock:
             if self._deleted:
                 self.compact()
-            index_bytes = faiss.serialize_index(self.index)
-            meta = {
-                "format": SNAPSHOT_FORMAT,
-                "index_type": self.index_type,
-                "shard_id": self.shard_id,
-                "dim": self.dim,
-                "next_id": self._next_id,
-                "chunks": {str(i): c.model_dump(exclude={"embedding"}) for i, c in self.id_to_chunk.items()},
-                "docs": {d: info.model_dump() for d, info in self.docs.items()},
+            return {
+                "index_bytes": faiss.serialize_index(self.index),
+                "mutations": self.mutations,
+                "meta": {
+                    "format": SNAPSHOT_FORMAT,
+                    "index_type": self.index_type,
+                    "shard_id": self.shard_id,
+                    "dim": self.dim,
+                    "next_id": self._next_id,
+                    "wal_seq": self.wal_seq,
+                    "saved_at": time.time(),
+                    "chunks": {str(i): c.model_dump(exclude={"embedding"}) for i, c in self.id_to_chunk.items()},
+                    "docs": {d: info.model_dump() for d, info in self.docs.items()},
+                },
             }
-            mutations = self.mutations
-        meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
 
+    def write_snapshot(self, path: str, captured: Dict[str, Any]) -> int:
+        """Atomically writes a captured snapshot to one `.npz` file (tmp + fsync + rename), outside the store lock,
+        so a crash mid-write leaves the previous snapshot intact. Returns the document count."""
+        meta = captured["meta"]
+        meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         tmp = f"{path}.tmp"
         with open(tmp, "wb") as f:
-            np.savez(f, index=index_bytes, meta=meta_bytes)
+            np.savez(f, index=captured["index_bytes"], meta=meta_bytes)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-        self.saved_mutations = mutations
-        logger.info(f"[{self.shard_id}] Snapshot saved to {path}: {len(meta['docs'])} docs, {len(meta['chunks'])} vectors")
+        self.saved_mutations = captured["mutations"]
+        logger.info(f"[{self.shard_id}] Snapshot saved to {path}: {len(meta['docs'])} docs, {len(meta['chunks'])} vectors "
+                    f"(wal seq {meta['wal_seq']})")
         return len(meta["docs"])
+
+    def save(self, path: str) -> int:
+        """capture() + write_snapshot(). Returns the document count."""
+        return self.write_snapshot(path, self.capture())
 
     def load(self, path: str) -> int:
         """Replaces the store's contents with the snapshot at `path`. Returns the document count.
@@ -357,6 +371,8 @@ class FAISSVectorStore:
             for i, c in chunks.items():
                 self.bm25.add(i, c.text)
             self._next_id = max(meta["next_id"], max(chunks, default=0) + 1)
+            self.wal_seq = int(meta.get("wal_seq", 0))
+            self.snapshot_saved_at = meta.get("saved_at")
             if meta.get("index_type", "flat") != self.index_type:
                 logger.info(f"[{self.shard_id}] Snapshot index is {meta.get('index_type', 'flat')}; rebuilding as {self.index_type}")
                 self.compact()

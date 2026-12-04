@@ -82,6 +82,11 @@ class CoordinatorState:
         # doc_id -> version at which it was deleted, so repair doesn't resurrect it from a shard that missed the delete
         self.tombstones: Dict[str, int] = {}
         self.last_repair: Dict[str, Any] = {}
+        # shard_id -> unix time it was first seen down (persisted); tombstones newer than that are kept until it's back
+        self._known_down_since: Dict[str, float] = {}
+        self._event_seq = 0  # last shared event (from other coordinators) re-published here
+        # Unix time of the oldest write (by any coordinator) that missed a replica and no clean repair has fixed yet
+        self.repair_pending_since: Optional[float] = None
         self._lock = asyncio.Lock()
         self._repair_lock = asyncio.Lock()
         self.repair_requested = asyncio.Event()
@@ -103,7 +108,7 @@ class CoordinatorState:
         self.state = state_store or StateStore()
 
     async def _persist(self, fn, *args):
-        """Runs a blocking StateStore write in a thread; logs (doesn't raise) if Redis fails."""
+        """Runs a blocking StateStore write in a thread (the store itself falls back to memory if Redis fails)."""
         try:
             await asyncio.to_thread(fn, *args)
         except Exception as e:
@@ -114,6 +119,8 @@ class CoordinatorState:
         try:
             self.tombstones.update(await asyncio.to_thread(self.state.load_tombstones))
             overrides = await asyncio.to_thread(self.state.load_nodes)
+            self._known_down_since = await asyncio.to_thread(self.state.load_down_since)
+            await self.sync_events(initial=True)
         except Exception as e:
             logger.error(f"Could not load coordinator state ({e}); starting from SHARD_NODES only.")
             overrides = {}
@@ -121,6 +128,26 @@ class CoordinatorState:
         nodes = merge_node_registry(configured, overrides)
         logger.info(f"Coordinator state ({self.state.backend}): {len(self.tombstones)} tombstones, nodes {sorted(nodes)}")
         return nodes
+
+    async def sync_events(self, initial: bool = False) -> int:
+        """Pushes this coordinator's notable events to the shared store and re-publishes the ones other coordinators
+        pushed since the last call, so every coordinator's activity feed shows the whole cluster. Returns how many
+        remote events arrived."""
+        outbox = self.events.take_outbox()
+        if outbox:
+            await asyncio.to_thread(self.state.push_events,
+                                    [{**e, "origin": self.coordinator_id} for e in outbox])
+        shared = await asyncio.to_thread(self.state.events_after, self._event_seq)
+        arrived = 0
+        for event in shared:
+            self._event_seq = max(self._event_seq, event.get("seq", 0))
+            if event.get("origin") == self.coordinator_id:
+                continue
+            # At startup the history is filled without broadcasting (nobody is subscribed yet)
+            self.events.publish(event["type"], {**event["data"], "origin": event.get("origin")},
+                                timestamp=event.get("timestamp"), remote=True, broadcast=not initial)
+            arrived += 1
+        return arrived
 
     async def refresh_leadership(self) -> bool:
         """Takes or renews the leader lease. Only the leader runs the background repair loop."""
@@ -152,6 +179,10 @@ class CoordinatorState:
             logger.error(f"State sync failed: {e}")
             return {"added": [], "removed": []}
         self.tombstones = tombstones
+        try:
+            self.repair_pending_since = await asyncio.to_thread(self.state.repair_pending_since)
+        except Exception as e:
+            logger.error(f"State sync (repair pending) failed: {e}")
         configured = {shard_id: f"{host}:{port}" for shard_id, host, port in config.shard_nodes()}
         wanted = merge_node_registry(configured, overrides)
         added = [s for s in wanted if s not in self.nodes]
@@ -193,6 +224,7 @@ class CoordinatorState:
                 "draining": False,
                 "vector_count": 0,
                 "last_check": time.time(),
+                "down_since": self._known_down_since.get(shard_id),
             }
             if healthy:
                 self.ring.add_node(shard_id)
@@ -222,12 +254,20 @@ class CoordinatorState:
         responses = await asyncio.gather(*(probe(info["stub"]) for _, info in snapshot))
 
         changed = False
+        down_changes: List[Tuple[str, Optional[float]]] = []
         async with self._lock:
             for (shard_id, info), resp in zip(snapshot, responses):
                 info["last_check"] = time.time()
                 if self.nodes.get(shard_id) is not info:
                     continue  # removed while we were probing
-                if resp is not None and resp.healthy:
+                up = resp is not None and resp.healthy
+                if up and info["down_since"] is not None:
+                    info["down_since"] = None
+                    down_changes.append((shard_id, None))
+                elif not up and info["down_since"] is None:
+                    info["down_since"] = time.time()
+                    down_changes.append((shard_id, info["down_since"]))
+                if up:
                     if not info["healthy"]:
                         logger.info(f"HEARTBEAT: Shard node [{shard_id}] RECOVERED! Re-adding to hash ring.")
                         info["healthy"] = True
@@ -246,6 +286,8 @@ class CoordinatorState:
                         self.events.publish("node_down", {"shard_id": shard_id, "address": info["address"]})
                     RAG_NODE_HEALTH.labels(shard_id=shard_id).set(0)
 
+        for shard_id, since in down_changes:
+            await self._persist(self.state.set_down_since, shard_id, since)
         if changed:
             self.repair_requested.set()
         return changed
@@ -296,8 +338,7 @@ class CoordinatorState:
         rf = replication_factor or config.DEFAULT_REPLICATION_FACTOR
         self.min_replication_factor = min(self.min_replication_factor, rf)
         quorum = max(1, min(write_quorum or config.WRITE_QUORUM, rf))
-        # Strictly increasing per coordinator even if two ingests land in the same clock tick
-        version = self._last_version = max(time.time_ns(), self._last_version + 1)
+        version = await self.next_version()
         target_shards = self.ring.get_nodes(doc_id, replication_factor=rf)
         if not target_shards:
             raise HTTPException(status_code=503, detail="No active shard nodes available in hash ring.")
@@ -343,7 +384,10 @@ class CoordinatorState:
                 "target_shards": target_shards, "failed_shards": failed,
             })
         if failed:
-            # Any shard that missed the write gets filled in by the repair loop
+            # Any shard that missed the write gets filled in by the repair loop. Until then some doc may have a single
+            # copy, so no coordinator may skip slow shards (straggler_check)
+            self.repair_pending_since = self.repair_pending_since or time.time()
+            await self._persist(self.state.mark_repair_pending, self.repair_pending_since)
             self.repair_requested.set()
 
         return IngestResult(
@@ -363,9 +407,16 @@ class CoordinatorState:
         )
         return resp.deleted_count
 
+    async def next_version(self) -> int:
+        """A document version that orders every write cluster-wide: strictly increasing across all coordinators
+        sharing Redis (a WATCH/MULTI counter), and ≥ this coordinator's clock in ns so it still reads as a time."""
+        floor = max(time.time_ns(), self._last_version + 1)
+        version = self._last_version = await asyncio.to_thread(self.state.next_version, floor)
+        return version
+
     async def delete(self, doc_id: str) -> Dict[str, Any]:
         """Deletes a document from every healthy shard and records a (persisted) tombstone for shards that are down."""
-        self.tombstones[doc_id] = time.time_ns()
+        self.tombstones[doc_id] = await self.next_version()
         await self._persist(self.state.set_tombstone, doc_id, self.tombstones[doc_id])
         stubs = await self.get_active_stubs()
         results = await asyncio.gather(
@@ -386,6 +437,7 @@ class CoordinatorState:
         """
         async with self._repair_lock:
             start = time.perf_counter()
+            started_at = time.time()
             stubs = await self.get_active_stubs()
             summary: Dict[str, Any] = {"copied": 0, "trimmed": 0, "tombstoned": 0, "errors": []}
             await self._prune_tombstones()
@@ -456,6 +508,12 @@ class CoordinatorState:
                 "finished_at": time.time(),
             })
             self.last_repair = summary
+            if not summary["errors"]:
+                # A clean pass fixed every write that missed a replica before it started (such a write changed a
+                # bucket digest after the baseline, so even an incremental pass looked at it)
+                if self.repair_pending_since is not None and self.repair_pending_since < started_at:
+                    self.repair_pending_since = None
+                await self._persist(self.state.clear_repair_pending, started_at)
             if summary["copied"] or summary["trimmed"] or summary["tombstoned"] or summary["errors"]:
                 logger.info(f"REPAIR: {summary}")
                 self.events.publish("repair_completed", summary)
@@ -465,7 +523,8 @@ class CoordinatorState:
         """For tail-tolerant reads: a predicate "do these responding shards hold a replica of every key?", or None
         when skipping slow shards isn't known to be safe (no clean repair yet, repair pending, or rf < 2 docs)."""
         if (config.STRAGGLER_GRACE_MS < 0 or not self.last_repair or self.last_repair.get("errors")
-                or self.repair_requested.is_set() or self.min_replication_factor < 2):
+                or self.repair_requested.is_set() or self._repair_lock.locked()
+                or self.repair_pending_since is not None or self.min_replication_factor < 2):
             return None
         sets = self.ring.replica_sets(self.min_replication_factor)
         return lambda responded: bool(sets) and all(s & responded for s in sets)
@@ -510,6 +569,11 @@ class CoordinatorState:
         if config.TOMBSTONE_TTL_SECONDS <= 0:
             return
         cutoff = time.time_ns() - int(config.TOMBSTONE_TTL_SECONDS * 1e9)
+        # A shard that's been down since before a tombstone was written may still hold the deleted doc: keep every
+        # tombstone newer than the earliest such outage until that shard is back (or removed)
+        down = [info["down_since"] for info in self.nodes.values() if info["down_since"] is not None]
+        if down:
+            cutoff = min(cutoff, int(min(down) * 1e9))
         expired = [d for d, v in self.tombstones.items() if v < cutoff]
         for doc_id in expired:
             del self.tombstones[doc_id]
@@ -574,6 +638,7 @@ class CoordinatorState:
             "replication_factor": config.DEFAULT_REPLICATION_FACTOR,
             "write_quorum": max(1, min(config.WRITE_QUORUM, config.DEFAULT_REPLICATION_FACTOR)),
             "state_backend": self.state.backend,
+            "state_degraded": self.state.degraded,
             "coordinator_id": self.coordinator_id,
             "repair_leader": self.is_leader,
             "tombstones": len(self.tombstones),
@@ -587,6 +652,7 @@ class CoordinatorState:
                     "vector_count": info["vector_count"],
                     "ring_share_pct": ring_dist.get(shard_id, 0.0),
                     "fault": self.faults.get(shard_id, {"mode": "none", "latency_ms": 0}),
+                    "down_since": info["down_since"],
                 }
                 for shard_id, info in self.nodes.items()
             ],
@@ -707,8 +773,12 @@ coordinator = CoordinatorState()
 async def _heartbeat_loop():
     while True:
         try:
+            if await asyncio.to_thread(coordinator.state.maybe_reconnect):
+                await coordinator.sync_state(force=True)
+            await asyncio.to_thread(coordinator.cache.maybe_reconnect)
             await coordinator.refresh_leadership()
             await coordinator.sync_state()
+            await coordinator.sync_events()
             await coordinator.check_node_health()
             if coordinator.events.subscriber_count:
                 coordinator.events.publish("cluster_status", coordinator.status_snapshot())

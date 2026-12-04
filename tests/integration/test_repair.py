@@ -223,3 +223,28 @@ async def test_slow_shard_is_skipped_once_replicas_cover_the_ring(cluster, monke
     assert slow["stragglers_skipped"] == [] and slow["total_scatter_latency_ms"] >= 1000
     await coord.ingest("doc_single", "A document stored once.", replication_factor=1)
     assert coord.straggler_check() is None
+
+
+async def test_no_straggler_skipping_after_a_partial_write_until_a_clean_repair(cluster, monkeypatch):
+    """A write that missed a replica leaves a doc with one copy: skipping a slow shard could miss it."""
+    from coordinator.state_store import StateStore
+    from tests.fakes import FakeRedis
+    coord, _, servicers, _ = cluster
+    coord.state = StateStore(client=FakeRedis())
+    for doc_id, text in DOCS.items():
+        await coord.ingest(doc_id, text, replication_factor=2)
+    assert (await coord.repair())["errors"] == []
+    assert coord.straggler_check() is not None
+
+    target = coord.ring.get_nodes("doc_partial", replication_factor=2)[1]
+    servicers[target].fault_mode = "down"
+    result = await coord.ingest("doc_partial", "Only one replica got this.", replication_factor=2)
+    assert result.failed_shards and coord.straggler_check() is None
+    coord.repair_requested.clear()  # even once the local flag is consumed, the marker keeps skipping off
+    assert coord.straggler_check() is None
+    assert coord.state.repair_pending_since() is not None  # visible to other coordinators through Redis
+
+    servicers[target].fault_mode = "none"
+    assert (await coord.repair())["errors"] == []
+    assert coord.repair_pending_since is None and coord.state.repair_pending_since() is None
+    assert coord.straggler_check() is not None

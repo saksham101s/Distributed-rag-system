@@ -73,3 +73,89 @@ async def test_sync_picks_up_nodes_and_tombstones_from_other_coordinators(monkey
         await a.close()
         await b.close()
         await server.stop(0)
+
+
+async def test_versions_are_ordered_across_coordinators_despite_clock_skew(monkeypatch):
+    """Coordinator a's clock runs an hour ahead. b's later write must still win (versions come from Redis)."""
+    import time as time_mod
+    import coordinator.coordinator_service as svc
+
+    redis = FakeRedis()
+    a = CoordinatorState(StateStore(client=redis))
+    b = CoordinatorState(StateStore(client=redis))
+    real = time_mod.time_ns
+    monkeypatch.setattr(svc.time, "time_ns", lambda: real() + 3600 * 10**9)
+    v_a = await a.next_version()
+    monkeypatch.setattr(svc.time, "time_ns", real)
+    v_b = await b.next_version()
+    assert v_b > v_a  # without the shared counter, b's version would be an hour "older"
+    assert await a.next_version() > v_b
+    await a.close()
+    await b.close()
+
+
+async def test_events_are_shared_between_coordinators():
+    redis = FakeRedis()
+    a = CoordinatorState(StateStore(client=redis))
+    b = CoordinatorState(StateStore(client=redis))
+    queue = b.events.subscribe()
+    a.events.publish("document_deleted", {"doc_id": "x"})
+    a.events.publish("node_down", {"shard_id": "s"})  # each coordinator sees this itself: not shared
+    assert await a.sync_events() == 0
+    assert await b.sync_events() == 1
+    event = queue.get_nowait()
+    assert event.type == "document_deleted" and event.data["doc_id"] == "x" and event.data["origin"] == a.coordinator_id
+    assert await b.sync_events() == 0  # nothing new; own events aren't echoed back to a either
+    assert await a.sync_events() == 0
+
+    c = CoordinatorState(StateStore(client=redis))  # a restarted coordinator gets the history
+    await c.sync_events(initial=True)
+    assert [e.type for e in c.events.history] == ["document_deleted"]
+    for coord in (a, b, c):
+        await coord.close()
+
+
+async def test_redis_outage_falls_back_to_memory_and_resyncs():
+    redis = FakeRedis()
+    from tests.fakes import DownRedis
+    store = StateStore(client=redis, connector=lambda: redis)
+    store.set_tombstone("before", 1)
+    store.redis_client = DownRedis()          # Redis goes away mid-flight
+    store.set_tombstone("during", 2)           # recorded in memory, no exception
+    store.save_node("shard_9", "h:9")
+    store.push_events([{"type": "document_deleted", "data": {}}])
+    assert store.backend == "memory" and store.degraded
+    assert store.load_tombstones() == {"before": 1, "during": 2}
+    v = store.next_version(10)
+    assert store.maybe_reconnect(interval=0)   # Redis is back: memory state is written back
+    assert not store.degraded and store.backend == "redis"
+    assert redis.hgetall("rag:tombstones") == {"before": "1", "during": "2"}
+    assert "shard_9" in redis.hgetall("rag:nodes")
+    assert int(redis.get("rag:version")) >= v
+    assert [e["type"] for e in store.events_after(0)] == ["document_deleted"]
+
+
+async def test_tombstones_outlive_ttl_while_a_shard_that_missed_them_is_down(monkeypatch):
+    monkeypatch.setattr(config, "SHARD_NODES", "")
+    monkeypatch.setattr(config, "TOMBSTONE_TTL_SECONDS", 60)
+    import coordinator.coordinator_service as svc
+    redis = FakeRedis()
+    coord = CoordinatorState(StateStore(client=redis))
+    await coord.register_node("shard_gone", "127.0.0.1", 1, healthy=False)  # nothing listens there
+    await coord.check_node_health()
+    since = coord.nodes["shard_gone"]["down_since"]
+    assert since is not None and float(redis.hgetall("rag:down_since")["shard_gone"]) == since
+
+    coord.tombstones = {"old": int((since - 3600) * 1e9), "missed": int((since + 1) * 1e9)}
+    real = svc.time.time_ns
+    monkeypatch.setattr(svc.time, "time_ns", lambda: real() + 7200 * 10**9)  # both are past the TTL now
+    await coord._prune_tombstones()
+    assert set(coord.tombstones) == {"missed"}  # the down shard may still hold "missed": keep it
+
+    # A restarted coordinator still knows when the shard went down
+    coord2 = CoordinatorState(StateStore(client=redis))
+    await coord2.load_state()
+    await coord2.register_node("shard_gone", "127.0.0.1", 1)
+    assert coord2.nodes["shard_gone"]["down_since"] == since
+    await coord.close()
+    await coord2.close()
