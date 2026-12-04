@@ -1,7 +1,7 @@
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { streamQuery } from "../lib/api";
 import { Turn, loadTurns, saveTurns } from "../lib/chatHistory";
-import { AnswerText, SourceCard, TelemetryStrip } from "./AnswerParts";
+import { AnswerText, SourceCard, TelemetryStrip, citedSources } from "./AnswerParts";
 import { Icon } from "./Icon";
 import { ErrorBanner } from "./ui";
 
@@ -151,6 +151,7 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
                         {t.sources.map((s, i) => (
                           <SourceCard
                             key={s.chunk_id}
+                            cited={citedSources(t.answer).has(i + 1)}
                             anchorId={`source-${t.id}-${i + 1}`}
                             source={s}
                             rank={i + 1}

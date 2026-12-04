@@ -1,12 +1,31 @@
 import logging
 import re
 import time
-from typing import Callable, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from pydantic import BaseModel
 from shared.faiss_store import SearchResult
 from shared.config import config
 
 logger = logging.getLogger("LLMGenerator")
+
+# "[Source 2]", "[Source 1, 3]", "[Source 2 (doc: x)]"
+CITATION_RE = re.compile(r"\[Source\s+(\d+(?:\s*,\s*(?:Source\s+)?\d+)*)[^\]]*\]")
+
+
+def extract_citations(answer: str, sources: List[SearchResult]) -> List[Dict[str, Any]]:
+    """Sources the answer cites, in first-cited order: [{index (1-based), chunk_id, doc_id}]. Out-of-range numbers are ignored."""
+    seen: List[int] = []
+    for match in CITATION_RE.finditer(answer):
+        for num in re.findall(r"\d+", match.group(1)):
+            n = int(num)
+            if 1 <= n <= len(sources) and n not in seen:
+                seen.append(n)
+    return [{"index": n, "chunk_id": sources[n - 1].chunk_id, "doc_id": sources[n - 1].doc_id} for n in seen]
+
+
+def _first_sentence(text: str, limit: int = 220) -> str:
+    sentence = re.split(r"(?<=[.!?])\s+", text.strip(), maxsplit=1)[0]
+    return sentence if len(sentence) <= limit else sentence[:limit].rsplit(" ", 1)[0] + "…"
 
 
 class RAGResponse(BaseModel):
@@ -121,18 +140,18 @@ class LLMGenerator:
         if not context_chunks:
             return "No relevant context documents found."
         
-        context_str = ""
-        for i, chunk in enumerate(context_chunks, 1):
-            shard_info = f" [Shard: {chunk.shard_id}]" if chunk.shard_id else ""
-            context_str += f"[Source {i}{shard_info} (Doc: {chunk.doc_id}, Score: {chunk.score:.4f})]:\n{chunk.text}\n\n"
-        return context_str.strip()
+        return "\n\n".join(
+            f"[Source {i}] (doc: {chunk.doc_id})\n{chunk.text}" for i, chunk in enumerate(context_chunks, 1)
+        )
 
     def _build_prompt(self, query: str, context: str) -> str:
         return (
-            "You are a precise AI research assistant answering questions using only the provided context snippets.\n"
-            "If the context does not contain enough information to answer, state clearly that information is missing.\n\n"
-            f"--- CONTEXT START ---\n{context}\n--- CONTEXT END ---\n\n"
-            f"USER QUESTION: {query}\n\n"
+            "You are a precise research assistant. Answer the question using only the numbered sources below.\n"
+            "Cite every claim with the number of the source it comes from, written exactly like [Source 2] "
+            "(several sources: [Source 1] [Source 3]). Don't cite sources you didn't use.\n"
+            "If the sources don't contain the answer, say what is missing instead of guessing.\n\n"
+            f"--- SOURCES ---\n{context}\n--- END OF SOURCES ---\n\n"
+            f"QUESTION: {query}\n\n"
             "ANSWER:"
         )
 
@@ -141,14 +160,15 @@ class LLMGenerator:
         if not context_chunks:
             answer = "Mock LLM Response: No relevant documents were retrieved from the vector index for your query."
         else:
-            top_source = context_chunks[0]
             shards = sorted({c.shard_id for c in context_chunks if c.shard_id})
-            answer = (
-                f"Mock LLM Response (Synthesized from {len(context_chunks)} retrieved chunks across {len(shards)} shard(s)):\n"
-                f"Based on doc '{top_source.doc_id}' (relevance score {top_source.score:.4f}):\n"
-                f"\"{top_source.text}\"\n\n"
-                f"Summary: The document indicates that {top_source.text[:150]}..."
-            )
+            lines = [
+                f"Mock answer (no LLM configured), built from the top {min(3, len(context_chunks))} of "
+                f"{len(context_chunks)} retrieved chunks across {len(shards)} shard(s):",
+                "",
+            ]
+            for i, chunk in enumerate(context_chunks[:3], 1):
+                lines.append(f"- {chunk.doc_id}: {_first_sentence(chunk.text)} [Source {i}]")
+            answer = "\n".join(lines)
             
         return RAGResponse(
             query=query,

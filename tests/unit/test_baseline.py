@@ -71,5 +71,5 @@ def test_llm_generator_mock():
 
     assert rag_resp.query == "What index does FAISS use?"
     assert len(rag_resp.sources) == 1
-    assert "Mock LLM Response" in rag_resp.answer
+    assert "Mock answer" in rag_resp.answer and "[Source 1]" in rag_resp.answer
     assert rag_resp.sources[0].doc_id == "doc_test"

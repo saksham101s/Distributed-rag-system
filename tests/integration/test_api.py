@@ -132,12 +132,15 @@ async def test_query_stream_events(api):
     assert names.count("token") > 3
     assert events[0][1]["sources"][0]["doc_id"] == "doc_raft"
     answer = "".join(d["text"] for n, d in events if n == "token")
-    assert "Mock LLM Response" in answer
+    assert "Mock answer" in answer and "[Source 1]" in answer
+    assert events[-1][1]["citations"][0] == {
+        "index": 1, "chunk_id": events[0][1]["sources"][0]["chunk_id"], "doc_id": "doc_raft"}
 
     # Second identical query is served from the cache, still as a stream
     cached = _parse_sse((await client.post("/api/v1/query/stream", json={"query": "How does Raft replicate?", "top_k": 3})).text)
     assert cached[0][1]["cached"] is True and cached[-1][1]["cached"] is True
     assert "".join(d["text"] for n, d in cached if n == "token") == answer
+    assert cached[-1][1]["citations"] == events[-1][1]["citations"]
 
 
 async def test_chaos_down_wipe_and_recover(api):

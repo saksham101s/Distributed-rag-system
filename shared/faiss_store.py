@@ -27,6 +27,7 @@ class SearchResult(BaseModel):
     replica_shards: List[str] = []  # other shards that returned this same chunk (set by the coordinator merge)
     keyword_score: Optional[float] = None  # BM25 score, if the chunk was a keyword hit
     fused_score: Optional[float] = None  # reciprocal-rank-fusion score (hybrid retrieval only)
+    rerank_score: Optional[float] = None  # cross-encoder score, if re-ranking ran
 
 
 class DocumentInfo(BaseModel):

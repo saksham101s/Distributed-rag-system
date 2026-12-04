@@ -6,6 +6,11 @@ import { Pill, ShardBadge } from "./ui";
 
 const CITATION = /\[Source (\d+)[^\]]*\]/g;
 
+/** 1-based source numbers the answer cites. */
+export function citedSources(text: string): Set<number> {
+  return new Set(Array.from(text.matchAll(CITATION), (m) => Number(m[1])));
+}
+
 /** Answer text with "[Source N …]" citations turned into buttons that highlight source card N. */
 export function AnswerText({ text, onCite }: { text: string; onCite: (index: number) => void }) {
   const parts: (string | { n: number; raw: string })[] = [];
@@ -31,7 +36,19 @@ export function AnswerText({ text, onCite }: { text: string; onCite: (index: num
   );
 }
 
-export function SourceCard({ source, rank, highlighted, anchorId }: { source: Source; rank: number; highlighted: boolean; anchorId?: string }) {
+export function SourceCard({
+  source,
+  rank,
+  highlighted,
+  anchorId,
+  cited = false,
+}: {
+  source: Source;
+  rank: number;
+  highlighted: boolean;
+  anchorId?: string;
+  cited?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const filename = typeof source.metadata?.filename === "string" ? source.metadata.filename : null;
   const pct = Math.max(0, Math.min(1, source.score)) * 100;
@@ -45,6 +62,11 @@ export function SourceCard({ source, rank, highlighted, anchorId }: { source: So
           {filename ?? source.doc_id}
         </span>
         <ShardBadge shardId={source.shard_id} title="Shard whose copy was used" />
+        {cited && (
+          <Pill tone="ok" title="The answer cites this source">
+            cited
+          </Pill>
+        )}
         {source.replica_shards && source.replica_shards.length > 0 && (
           <span className="replica-note" title={`Also returned by ${source.replica_shards.join(", ")}; duplicates were merged`}>
             also on {source.replica_shards.join(", ")}

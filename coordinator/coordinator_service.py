@@ -25,8 +25,9 @@ from proto_gen import vector_service_pb2, vector_service_pb2_grpc
 from shared.consistent_hash import ConsistentHashRing
 from shared.document_processor import DocumentProcessor
 from shared.embeddings import embeddings_engine
-from shared.llm import llm_generator, RAGResponse, StreamEvent
+from shared.llm import extract_citations, llm_generator, RAGResponse, StreamEvent
 from shared.faiss_store import SearchResult
+from shared.reranker import reranker
 from shared.text_extraction import UnsupportedFileType, doc_id_from_filename, extract_text
 from shared.config import config
 from shared.telemetry import (
@@ -677,10 +678,20 @@ class DistributedQueryRequest(BaseModel):
     query: str
     top_k: int = Field(default=config.DEFAULT_TOP_K, ge=1, le=50)
     mode: Optional[Literal["vector", "hybrid"]] = None  # default RETRIEVAL_MODE
+    rerank: Optional[bool] = None  # default: on when RERANK_MODEL is set
 
     @property
     def retrieval_mode(self) -> str:
         return self.mode or config.RETRIEVAL_MODE
+
+    @property
+    def use_rerank(self) -> bool:
+        return reranker.enabled and (self.rerank if self.rerank is not None else True)
+
+    @property
+    def cache_mode(self) -> str:
+        """Retrieval settings that change the answer, so they're part of the cache key."""
+        return self.retrieval_mode + ("+rerank" if self.use_rerank else "")
 
 
 class DistributedQueryResponse(BaseModel):
@@ -689,6 +700,7 @@ class DistributedQueryResponse(BaseModel):
     sources: List[Dict[str, Any]]
     telemetry: Dict[str, Any]
     provider_used: str
+    citations: List[Dict[str, Any]] = []  # sources the answer cites: {index (1-based), chunk_id, doc_id}
     cached: bool = False
 
 
@@ -735,20 +747,33 @@ def _format_sources(results: List[SearchResult]) -> List[Dict[str, Any]]:
             "replica_shards": r.replica_shards,
             "keyword_score": round(r.keyword_score, 4) if r.keyword_score is not None else None,
             "fused_score": r.fused_score,
+            "rerank_score": r.rerank_score,
             "metadata": r.metadata
         }
         for r in results
     ]
 
 
-async def _retrieve(query: str, top_k: int, mode: str = "vector") -> Tuple[List[SearchResult], Dict[str, Any]]:
-    """Embeds the query (off the event loop) and scatter-gathers it across the healthy shards (vector or hybrid)."""
+async def _retrieve(
+    query: str, top_k: int, mode: str = "vector", rerank: bool = False
+) -> Tuple[List[SearchResult], Dict[str, Any]]:
+    """Embeds the query (off the event loop), scatter-gathers it across the healthy shards (vector or hybrid),
+    and optionally re-ranks the top RERANK_CANDIDATES with the cross-encoder."""
     with span("embed_query"):
         query_vec = await asyncio.to_thread(embeddings_engine.embed_text, query)
     active_stubs = await coordinator.get_active_stubs()
+    rerank = rerank and reranker.enabled
+    fetch = max(top_k, config.RERANK_CANDIDATES) if rerank else top_k
     results, telemetry = await coordinator.scatter_gather.execute_scatter_gather(
-        query_vector=query_vec, shard_stubs=active_stubs, top_k=top_k, query_text=query, mode=mode
+        query_vector=query_vec, shard_stubs=active_stubs, top_k=fetch, query_text=query, mode=mode
     )
+    telemetry["reranked"] = rerank
+    if rerank:
+        start = time.perf_counter()
+        with span("rerank", candidates=len(results)):
+            results = await asyncio.to_thread(reranker.rerank, query, results, top_k)
+        telemetry["rerank_latency_ms"] = round((time.perf_counter() - start) * 1000.0, 2)
+        telemetry["unique_results"] = len(results)
     # Shards already out of the ring aren't queried, so they don't count as "degraded"; report them separately
     telemetry["shards_registered"] = len(coordinator.nodes)
     return results, telemetry
@@ -839,14 +864,14 @@ async def query_distributed_rag(req: DistributedQueryRequest):
 
     start_time = time.perf_counter()
 
-    cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.retrieval_mode)
+    cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.cache_mode)
     if cached_res:
         RAG_CACHE_HITS.labels(status="hit").inc()
         cached_res["cached"] = True
         return DistributedQueryResponse(**cached_res)
     RAG_CACHE_HITS.labels(status="miss").inc()
 
-    merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode)
+    merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode, req.use_rerank)
 
     # Blocking SDK call, so run it in a thread
     with span("llm_generate", provider=llm_generator.provider, chunks=len(merged_results)):
@@ -860,12 +885,13 @@ async def query_distributed_rag(req: DistributedQueryRequest):
         "sources": _format_sources(llm_resp.sources),
         "telemetry": telemetry,
         "provider_used": llm_resp.provider_used,
+        "citations": extract_citations(llm_resp.answer, llm_resp.sources),
         "cached": False
     }
 
     # Don't cache degraded answers: they may be missing results from a shard that is down
     if not telemetry.get("degraded"):
-        await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, response_dict, req.retrieval_mode)
+        await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, response_dict, req.cache_mode)
 
     return DistributedQueryResponse(**response_dict)
 
@@ -883,17 +909,18 @@ async def query_stream(req: DistributedQueryRequest):
     async def stream():
         start_time = time.perf_counter()
         try:
-            cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.retrieval_mode)
+            cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.cache_mode)
             if cached_res:
                 RAG_CACHE_HITS.labels(status="hit").inc()
                 yield sse("retrieval", {"sources": cached_res["sources"], "telemetry": cached_res["telemetry"], "cached": True})
                 yield sse("token", {"text": cached_res["answer"]})
                 yield sse("done", {"provider_used": cached_res["provider_used"], "model_name": cached_res.get("model_name", ""),
+                                   "citations": cached_res.get("citations", []),
                                    "latency_ms": round((time.perf_counter() - start_time) * 1000.0, 2), "cached": True})
                 return
             RAG_CACHE_HITS.labels(status="miss").inc()
 
-            merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode)
+            merged_results, telemetry = await _retrieve(req.query, req.top_k, req.retrieval_mode, req.use_rerank)
             sources = _format_sources(merged_results)
             yield sse("retrieval", {"sources": sources, "telemetry": telemetry, "cached": False})
 
@@ -933,14 +960,15 @@ async def query_stream(req: DistributedQueryRequest):
 
             latency = time.perf_counter() - start_time
             RAG_QUERY_LATENCY.observe(latency)
+            citations = extract_citations("".join(parts), merged_results)
             yield sse("done", {"provider_used": done.provider_used if done else "", "model_name": done.model_name if done else "",
-                               "latency_ms": round(latency * 1000.0, 2), "cached": False})
+                               "citations": citations, "latency_ms": round(latency * 1000.0, 2), "cached": False})
 
             if done and not telemetry.get("degraded"):
                 await asyncio.to_thread(coordinator.cache.set, req.query, req.top_k, {
                     "query": req.query, "answer": "".join(parts), "sources": sources, "telemetry": telemetry,
-                    "provider_used": done.provider_used, "model_name": done.model_name, "cached": False,
-                }, req.retrieval_mode)
+                    "provider_used": done.provider_used, "model_name": done.model_name, "citations": citations, "cached": False,
+                }, req.cache_mode)
         except Exception as e:
             logger.error(f"Streaming query failed: {e}")
             yield sse("error", {"message": str(e)})

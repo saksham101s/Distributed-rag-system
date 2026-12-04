@@ -22,6 +22,9 @@ class SystemConfig(BaseModel):
     RRF_K: int = int(os.getenv("RRF_K", "60"))
     # Per-list depth fetched from each shard before fusion (at least top_k)
     HYBRID_CANDIDATES: int = int(os.getenv("HYBRID_CANDIDATES", "20"))
+    # Cross-encoder re-ranking at the coordinator; empty = off (e.g. cross-encoder/ms-marco-MiniLM-L-6-v2)
+    RERANK_MODEL: str = os.getenv("RERANK_MODEL", "")
+    RERANK_CANDIDATES: int = int(os.getenv("RERANK_CANDIDATES", "20"))
 
     # Distributed Architecture Configuration
     # Comma-separated "shard_id=host:port" list of shard nodes the coordinator manages
