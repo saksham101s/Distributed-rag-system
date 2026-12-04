@@ -1,0 +1,46 @@
+{"_id": "q01", "text": "Why did checkout return 503 errors on a Friday evening?", "kind": "paraphrase"}
+{"_id": "q02", "text": "What happened when the database connections ran out?", "kind": "paraphrase"}
+{"_id": "q03", "text": "What statement_timeout was set for the reporting role?", "kind": "keyword"}
+{"_id": "q04", "text": "Why did search get slow after the deploy emptied the cache?", "kind": "paraphrase"}
+{"_id": "q05", "text": "Which deploy step ran FLUSHALL?", "kind": "keyword"}
+{"_id": "q06", "text": "How do we stop many requests from recomputing the same missing cache entry at once?", "kind": "paraphrase"}
+{"_id": "q07", "text": "What does error TLS-HANDSHAKE-42 mean?", "kind": "keyword"}
+{"_id": "q08", "text": "Why were card processor confirmations lost and reconciled manually?", "kind": "paraphrase"}
+{"_id": "q09", "text": "Customers got the same order email several times, why?", "kind": "paraphrase"}
+{"_id": "q10", "text": "What visibility timeout does the notification queue use now?", "kind": "keyword"}
+{"_id": "q11", "text": "How do I promote the standby database when the primary is down?", "kind": "paraphrase"}
+{"_id": "q12", "text": "pg_last_xact_replay_timestamp replication lag check", "kind": "keyword"}
+{"_id": "q13", "text": "What should I do after failover so the old primary can't take writes?", "kind": "paraphrase"}
+{"_id": "q14", "text": "RedisMemoryHigh alert", "kind": "keyword"}
+{"_id": "q15", "text": "Which eviction policy must the queue cluster use and why?", "kind": "paraphrase"}
+{"_id": "q16", "text": "How do I find unusually large keys in the cache?", "kind": "paraphrase"}
+{"_id": "q17", "text": "The data volume is almost out of space, what do I check?", "kind": "paraphrase"}
+{"_id": "q18", "text": "Is it safe to delete write-ahead log files manually?", "kind": "paraphrase"}
+{"_id": "q19", "text": "deployctl rollback command", "kind": "keyword"}
+{"_id": "q20", "text": "Are schema migrations undone when we revert a release?", "kind": "paraphrase"}
+{"_id": "q21", "text": "Why do internal services use protobuf instead of JSON over HTTP?", "kind": "paraphrase"}
+{"_id": "q22", "text": "Can I reuse an old field number in a protobuf message?", "kind": "paraphrase"}
+{"_id": "q23", "text": "How are account balances computed in the ledger?", "kind": "paraphrase"}
+{"_id": "q24", "text": "FundsCaptured RefundIssued events", "kind": "keyword"}
+{"_id": "q25", "text": "What are the rollout percentages for a new feature?", "kind": "paraphrase"}
+{"_id": "q26", "text": "checkout.new_tax_engine.enabled", "kind": "keyword"}
+{"_id": "q27", "text": "Why did we pick a hash ring with virtual nodes for the cache tier?", "kind": "paraphrase"}
+{"_id": "q28", "text": "Why was rendezvous hashing rejected?", "kind": "keyword"}
+{"_id": "q29", "text": "How long do I have to acknowledge a page before it escalates?", "kind": "paraphrase"}
+{"_id": "q30", "text": "Do I get time off after a rough on-call week?", "kind": "paraphrase"}
+{"_id": "q31", "text": "What counts as a SEV2?", "kind": "keyword"}
+{"_id": "q32", "text": "When is a blameless postmortem required?", "kind": "paraphrase"}
+{"_id": "q33", "text": "Where should API keys and passwords be stored?", "kind": "paraphrase"}
+{"_id": "q34", "text": "gitleaks pre-commit hook", "kind": "keyword"}
+{"_id": "q35", "text": "Which fields must every log line include?", "kind": "paraphrase"}
+{"_id": "q36", "text": "What happens to a log line that contains a credit card number?", "kind": "paraphrase"}
+{"_id": "q37", "text": "What status code and header does the gateway send when a client is throttled?", "kind": "paraphrase"}
+{"_id": "q38", "text": "X-Internal-Caller header", "kind": "keyword"}
+{"_id": "q39", "text": "How quickly do catalog changes show up in search results?", "kind": "paraphrase"}
+{"_id": "q40", "text": "How do we make sure a retried charge doesn't bill the customer twice?", "kind": "paraphrase"}
+{"_id": "q41", "text": "When do settlement files arrive?", "kind": "keyword"}
+{"_id": "q42", "text": "How much does sending a text message cost?", "kind": "paraphrase"}
+{"_id": "q43", "text": "VPN error 809", "kind": "keyword"}
+{"_id": "q44", "text": "How much can I expense for a monitor and keyboard?", "kind": "paraphrase"}
+{"_id": "q45", "text": "Which incidents involved the Redis cache?", "kind": "paraphrase"}
+{"_id": "q46", "text": "What are the rules for idempotency in our services?", "kind": "paraphrase"}
