@@ -5,7 +5,7 @@
 .venv
 venv
 *.pdf
-SYSTEM_ARCHITECTURE_GUIDE.html
+docs/legacy/
 frontend/node_modules
 frontend/dist
 data
