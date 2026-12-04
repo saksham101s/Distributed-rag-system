@@ -1,223 +1,218 @@
-# Distributed RAG System (Sharded Vector Search, Consistent Hashing & gRPC Scatter-Gather)
+# Distributed RAG System
 
-A production-grade, fault-tolerant **Distributed Retrieval-Augmented Generation (RAG)** infrastructure built in Python using FastAPI, gRPC, FAISS, Redis, OpenTelemetry, Prometheus, and a single-page React UI.
+[![CI](https://github.com/saksham101s/Distributed-rag-system/actions/workflows/ci.yml/badge.svg)](https://github.com/saksham101s/Distributed-rag-system/actions/workflows/ci.yml)
 
-This project implements the foundational distributed systems primitives that power real-world vector databases (Pinecone, Milvus, Qdrant) and enterprise RAG platforms.
+A sharded, replicated, self-healing **retrieval-augmented generation** backend, built from the primitives real vector
+databases use: a consistent-hash ring, gRPC scatter-gather, replica repair with versioned writes, hybrid retrieval, and a
+measured retrieval-quality benchmark. Python (FastAPI, gRPC asyncio, FAISS), Redis, a React UI, and OpenTelemetry, Prometheus,
+Grafana and Jaeger for observability.
 
----
+**Highlights**
 
-## System Architecture
-
-```
-                                  +-----------------------+
-                                  | React UI / Client API |
-                                  +-----------+-----------+
-                                              |
-                                     HTTP REST / JSON
-                                              |
-                                              v
-                                  +-----------------------+
-                                  |   Coordinator Node    | <---> [ Redis Cache ]
-                                  | (FastAPI / Scatter-   | <---> [ Prometheus Metrics ]
-                                  |     Gather Router)    |
-                                  +---+-------+-------+---+
-                                      |       |       |
-                     +----------------+       |       +----------------+
-                     | gRPC                   | gRPC                   | gRPC
-                     v                        v                        v
-            +----------------+       +----------------+       +----------------+
-            |  Shard Node 0  |       |  Shard Node 1  |       |  Shard Node 2  |
-            | (FAISS Index + |       | (FAISS Index + |       | (FAISS Index + |
-            |  gRPC Server)  |       |  gRPC Server)  |       |  gRPC Server)  |
-            +----------------+       +----------------+       +----------------+
-               Primary S0               Primary S1               Primary S2
-               Replica S2               Replica S0               Replica S1
-```
+- **Hybrid retrieval + re-ranking, measured.** Each shard keeps a FAISS index and a BM25 index; the coordinator fuses them with
+  reciprocal rank fusion and can re-rank with a cross-encoder. On BEIR **SciFact**, nDCG@10 goes from **0.675 → 0.713**
+  (see [Results](#results)).
+- **Survives shard failure mid-query.** Every document lives on N=2 shards. A chaos test SIGKILLs a shard during a burst
+  of 55 queries: every query is answered from replicas, and repair restores exact ring placement when the shard returns.
+- **Tail-tolerant reads.** Once the shards that answered hold a replica of every ring range, the coordinator stops waiting
+  for stragglers: a shard slowed by 1 s no longer slows queries.
+- **Incremental anti-entropy repair.** Shards publish per-bucket digests of `(doc_id, version)`; repair only lists buckets
+  whose digest changed, and does nothing at all when the cluster is quiet.
+- **Durable and elastic.** Shards snapshot to disk and reload on restart; shards can be added or drained at runtime;
+  several coordinators can share one Redis, with a lease electing the one that runs repair.
+- **Answers cite their sources.** The LLM (Claude, Gemini, or an offline mock) is asked to cite `[Source N]`, and the API returns which
+  chunks were cited.
 
 ---
 
-## Key Features & Core Distributed Systems Concepts
+## Architecture
 
-1. **Hand-Rolled Consistent Hash Ring** (`shared/consistent_hash.py`):
-   - Implemented from scratch using MD5 32-bit integer ring mapping (`[0, 2^32 - 1]`).
-   - Uses $V=100$ virtual nodes per physical shard to enforce uniform key distribution ($33.33\% \pm 2\%$).
-   - Minimizes key remapping churn on node join/leave ($\sim 1/N$ remapped vs $\sim (N-1)/N$ in static `hash % N`).
+```mermaid
+flowchart LR
+  UI["React UI<br/>(chat, documents, cluster)"] -- "REST + SSE" --> C
+  subgraph C["Coordinator (FastAPI) ×N"]
+    direction TB
+    R["Consistent-hash ring<br/>100 vnodes / shard"]
+    SG["Scatter-gather<br/>merge · RRF · re-rank"]
+    REP["Heartbeat + digest repair<br/>(leader only)"]
+  end
+  C <-- "cache, tombstones,<br/>registry, leader lease" --> Redis[(Redis)]
+  C -- "gRPC" --> S0 & S1 & S2
+  subgraph S0["Shard 0"]
+    F0["FAISS (flat / HNSW)<br/>+ BM25"] --- D0[(snapshot)]
+  end
+  subgraph S1["Shard 1"]
+    F1["FAISS + BM25"] --- D1[(snapshot)]
+  end
+  subgraph S2["Shard 2"]
+    F2["FAISS + BM25"] --- D2[(snapshot)]
+  end
+  C -. "OTLP traces" .-> J[Jaeger]
+  S0 & S1 & S2 -. "OTLP" .-> J
+  P[Prometheus] -- "/metrics" --> C
+  G[Grafana] --> P & J
+```
 
-2. **gRPC Scatter-Gather Concurrent Fan-Out** (`coordinator/scatter_gather.py`):
-   - Coordinator fans query out across active shard nodes concurrently using `asyncio.gather` over gRPC.
-   - Enforces per-shard timeouts ($1.5s$) to isolate slow/dead nodes without blocking the entire request.
-   - Merges candidate chunks across shards, de-duplicates replica hits by `chunk_id`, drops chunks from stale document versions, and re-ranks top-$K$ by inner-product similarity score.
+**Write path.** `doc_id` is hashed onto the ring; the document's chunks go to its `rf` (default 2) clockwise shards with a
+coordinator-assigned version. Shards reject older versions, so re-ingesting is an upsert and stale replicas can never
+overwrite new data. A configurable write quorum `W` decides success; the repair loop fills in the rest.
 
-3. **Replication, Upserts & Anti-Entropy Repair** ($N=2$):
-   - Each document is written to its primary and replica shards; the ingest response reports which shards acked (`success` / `partial`).
-   - Re-ingesting a `doc_id` is an upsert: every write carries a version and shards ignore older versions.
-   - A repair loop (on every membership change, plus every 30s) copies missing or stale replicas and trims copies the ring no longer assigns, so a crashed shard is re-filled when it comes back empty.
-   - Reads fan out to every healthy shard (AP bias), so they survive the loss of any one replica.
+**Read path.** Semantic queries aren't keyed by `doc_id`, so they go to every healthy shard. Each shard returns its top
+vector hits and (in hybrid mode) its top BM25 hits. The coordinator drops hits from stale versions, de-duplicates
+replicas, fuses the two ranked lists with RRF, optionally re-ranks with a cross-encoder, and streams the LLM's cited
+answer back over SSE.
 
-4. **Heartbeat Failure Detection & Self-Healing Ring**:
-   - Background monitor pings gRPC `HealthCheck` endpoints every $2s$.
-   - Automatically removes dead shards from the ring, restores them upon recovery, and triggers a repair pass.
+**Repair.** Heartbeats every 2s move shards in and out of the ring. Repair copies missing replicas from a fresh holder and
+trims copies the ring no longer assigns, guarded by versions so it is safe even if two coordinators run it at once.
 
-5. **Redis Caching & Invalidation**:
-   - Query result cache with TTL. Invalidation on ingest/delete is O(1): keys carry a generation number that gets bumped.
-
-6. **End-to-End Observability**:
-   - OpenTelemetry spans for REST requests (FastAPI instrumentor), every coordinator→shard gRPC call (client + server instrumentors, context propagated), embedding and LLM calls. Set `TRACING_EXPORTER=console` to print them.
-   - Prometheus metrics at `/metrics`: query latency, cache hits, per-shard request latency, node health, ingests, repair operations.
-
-7. **Automated Chaos Testing** (`tests/chaos/chaos_test.py`):
-   - Starts 3 shard processes, ingests documents, SIGKILLs a shard while a burst of queries is in flight, and checks every query is answered from replicas. Then it restarts the shard empty and verifies repair puts every document back on its ring-assigned replicas.
+The full file map, APIs, protos and data flows are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
-## Tech Stack
+## Results
 
-- **Service Framework**: Python 3.11+, FastAPI, asyncio, uvicorn
-- **Inter-Service Communication**: gRPC with Protocol Buffers (`proto_gen/vector_service.proto`)
-- **Embeddings**: Local `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional dense vectors)
-- **Vector Search Engine**: FAISS (`IndexFlatIP` with L2 normalization for exact cosine similarity)
-- **Sharding**: Pure Python Consistent Hash Ring with virtual nodes
-- **Cache**: Redis (TTL + generation-based invalidation; in-process fallback when Redis is down)
-- **LLM Generator**: Swappable interface (Google Gemini, Anthropic Claude, or local Mock fallback)
-- **Observability**: OpenTelemetry (FastAPI + gRPC instrumentation) + Prometheus
-- **Frontend UI**: Vite + React 18 + TypeScript console (`frontend/`): streaming chat, document manager, live cluster view with failure controls
-- **Testing**: `pytest`, `pytest-asyncio`, Locust (load testing), custom Chaos script
+All numbers come from `python -m evaluation.run_eval` (the real coordinator and 3 in-process gRPC shards, rf=2) and
+`python -m evaluation.summarize`, on a 12-core laptop CPU, with no GPU. Raw results are in [`evaluation/results/`](evaluation/results).
+
+### Retrieval quality: BEIR SciFact (5,183 docs, 300 queries)
+
+| retrieval | chunking | Recall@10 | MRR@10 | nDCG@10 |
+|---|---|---|---|---|
+| vector (MiniLM-L6) | fixed 500/50 | 0.815 | 0.633 | 0.675 |
+| hybrid (vector + BM25, RRF) | fixed | 0.810 | 0.647 | 0.679 |
+| hybrid | **sentence-aware** | 0.830 | 0.658 | 0.694 |
+| vector + cross-encoder re-rank | fixed | 0.836 | **0.679** | **0.713** |
+| hybrid + re-rank | fixed | **0.841** | **0.679** | 0.712 |
+| hybrid, **HNSW** index | sentence | 0.830 | 0.657 | 0.693 |
+
+- The vector baseline (0.675) is in line with the published MiniLM-L6 SciFact score (about 0.645), which suggests the benchmark harness is measuring correctly.
+- Hybrid helps most with sentence-aware chunking (+0.015 nDCG). The cross-encoder is the largest single gain (+0.038), at
+  roughly 0.85 s per query on CPU for 30 candidates, so it's opt-in (`RERANK_MODEL`).
+- HNSW gives the same quality as exact search on this corpus.
+- A handwritten 22-doc / 46-query set (`evaluation/data/mini`, split into `keyword` and `paraphrase` questions) runs in CI as a
+  regression gate. Hybrid + re-rank reaches nDCG@10 1.000 on it.
+
+### Approximate search: exact vs HNSW (200k vectors, one shard, 1 thread)
+
+| index | efSearch | p50 | recall@10 vs exact |
+|---|---|---|---|
+| flat (exact) | – | 13.1 ms | 1.000 |
+| HNSW (M=32) | 16 | 0.05 ms | 0.994 |
+| HNSW | 64 (default) | 0.13 ms | 1.000 |
+
+The vectors here are real MiniLM embeddings plus small noise, so this is an easy case for HNSW. The SciFact row above is the
+real-data check. HNSW deletes are soft and the graph is compacted at 20% dead entries and before every snapshot.
+
+### Fault tolerance
+
+- `tests/chaos/chaos_test.py`: SIGKILL one of 3 shard processes during a 55-query burst. All 55 are answered (from
+  replicas), repair re-creates the missing copies, and after the restart repair trims them so placement matches the ring.
+- Tail-tolerant reads: with one shard slowed by 1 s, scatter latency stays under 500 ms and every document is still found
+  (`test_slow_shard_is_skipped_once_replicas_cover_the_ring`).
 
 ---
 
-## Quickstart Guide
+## Quickstart
 
-### 1. Installation
 ```bash
-git clone <repo-url>
-cd "Distributed RAG System"
-pip install -r requirements.txt
+python -m venv .venv && . .venv/bin/activate
+pip install --extra-index-url https://download.pytorch.org/whl/cpu torch -r requirements.txt
+
+# 3 shards (snapshots in data/shards) + the coordinator; CHAOS_ENABLED turns on the failure buttons in the UI
+export CHAOS_ENABLED=true
+for i in 0 1 2; do python shard_node/shard_service.py --shard-id shard_$i --port 5005$((i+1)) --snapshot-dir data/shards & done
+python coordinator/coordinator_service.py          # http://localhost:8000 (serves the UI once it's built)
+
+(cd frontend && npm install && npm run build)      # or `npm run dev` for :5173 with hot reload
+python scripts/seed_documents.py                   # a few sample documents
 ```
 
-### 2. Run Microservices
+Or run everything in containers: `docker compose up --build`. This starts the coordinator (UI on **:8000**), 3 shards with volumes, Redis, Prometheus
+(:9090), **Grafana** (:3000, dashboard provisioned) and **Jaeger** (:16686, a trace per query that spans the coordinator and
+every shard).
 
-**Terminal 1: Shard Node 0 (gRPC port 50051)**
-```bash
-python shard_node/shard_service.py --shard-id shard_0 --port 50051
-```
+To use a real LLM, set `LLM_PROVIDER=claude` with `ANTHROPIC_API_KEY`, or `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`. Without
+either, a mock answers from the top sources (with citations), so the whole UI works offline.
 
-**Terminal 2: Shard Node 1 (gRPC port 50052)**
-```bash
-python shard_node/shard_service.py --shard-id shard_1 --port 50052
-```
+### The UI
 
-**Terminal 3: Shard Node 2 (gRPC port 50053)**
-```bash
-python shard_node/shard_service.py --shard-id shard_2 --port 50053
-```
+- **Ask**: answers stream token by token. Citation chips jump to their source card, and cited sources are marked. Source cards show
+  the shard that served each chunk, its replicas, and whether it was a keyword match. Per-query telemetry shows per-shard
+  latency, skipped stragglers, retrieval mode and re-ranking. Hybrid and vector search can be switched per question.
+- **Documents**: upload `.txt`/`.md`/`.pdf`, or paste text. The catalog shows each document's version, chunks, replica placement and replication health.
+- **Cluster**: hash-ring share, shard health and vector counts, live event feed (SSE), coordinator / repair-leader status,
+  last repair scope, **add a shard** or **drain and remove** one, run repair, and, with `CHAOS_ENABLED`, take a shard
+  down, slow it, or wipe it and watch failover and repair happen.
 
-**Terminal 4: Coordinator REST API (port 8000)**
-```bash
-python coordinator/coordinator_service.py
-# Shard addresses come from SHARD_NODES (default: shard_0=localhost:50051,shard_1=localhost:50052,shard_2=localhost:50053)
-```
+### Key settings
 
-**Or everything at once with Docker:**
-```bash
-docker compose up --build   # coordinator, 3 shards, redis, prometheus
-```
-
-**Seed sample documents:**
-```bash
-python scripts/seed_documents.py
-```
-
-### Configuration (env vars)
-| Variable | Default | Meaning |
+| Variable | Default | |
 |---|---|---|
-| `SHARD_NODES` | `shard_0=localhost:50051,...` | Shards the coordinator manages |
-| `REPLICATION_FACTOR` | `2` | Default copies per document |
-| `REPAIR_INTERVAL_SECONDS` | `30` | Periodic repair pass (0 = only on membership change) |
-| `LLM_PROVIDER` | `mock` | `mock`, `gemini` or `claude` (needs `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`) |
-| `CLAUDE_MODEL` / `GEMINI_MODEL` | `claude-opus-5-5` / `gemini-2.5-flash` | Model used by each provider |
-| `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Query cache |
-| `TRACING_EXPORTER` | `none` | `console` prints OpenTelemetry spans |
-| `MAX_UPLOAD_MB` | `10` | Upload size limit |
-| `CHAOS_ENABLED` | `false` | Dev-only fault injection endpoints (set on coordinator **and** shards) |
-| `API_KEY` | _(empty)_ | If set, every `/api/v1` call needs `Authorization: Bearer <key>` (or `X-API-Key`); the UI asks for it on a sign-in screen. `/metrics` and the UI files stay open |
+| `REPLICATION_FACTOR` / `WRITE_QUORUM` | `2` / `1` | Copies per document / acks required |
+| `RETRIEVAL_MODE` | `hybrid` | or `vector` (per request: `mode`) |
+| `RERANK_MODEL` | _(off)_ | e.g. `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| `CHUNK_STRATEGY` | `sentence` | or `fixed` |
+| `INDEX_TYPE` | `flat` | or `hnsw` (shards; snapshots convert on load) |
+| `STRAGGLER_GRACE_MS` | `50` | how long to wait for stragglers once replicas cover the ring (negative = always wait) |
+| `SNAPSHOT_DIR` | _(off)_ | shard snapshot directory |
+| `API_KEY`, `CORS_ORIGINS`, `RATE_LIMIT_PER_MINUTE`, `MAX_REQUEST_MB` | off / same-origin / off / 2 | API hardening |
+| `TRACING_EXPORTER` | `none` | `console` or `otlp` (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 
-See `docs/ARCHITECTURE.md` for the full list.
-
-### 3. Web UI
-```bash
-cd frontend && npm install
-npm run dev        # http://localhost:5173, proxies /api to the coordinator on :8000 (override with COORDINATOR_URL)
-# or build once and let the coordinator serve it at http://localhost:8000/
-npm run build
-```
-The UI has three views:
-- **Ask**: answers stream in token by token. Each answer shows its source cards (score, the shard that served the chunk, and replicas that returned it too) and per-shard latency for that query.
-- **Documents**: drag-and-drop `.txt`/`.md`/`.pdf` upload or pasted text, the catalog with replica placement and replication health, a chunk viewer, and delete.
-- **Cluster**: the hash-ring share chart, shard health and vector counts, the live activity feed (Server-Sent Events), Run repair, and, with `CHAOS_ENABLED=true`, buttons to take a shard down, slow it, or wipe it and watch failover and repair happen.
-
-`docker compose up --build` builds the UI into the coordinator image, so it's served at http://localhost:8000/.
-
-The conversation is saved in the browser (localStorage, last 30 questions) and survives a reload; **Clear conversation** wipes it. When the coordinator has `API_KEY` set, the UI shows a sign-in screen and keeps the key in localStorage until you sign out. On screens narrower than 960px, the shard panel opens from the **Shards** button.
-
-UI tests: `npm test` runs vitest (lib unit tests and component tests with jsdom + Testing Library).
+Every setting is listed in [`docs/ARCHITECTURE.md` §6](docs/ARCHITECTURE.md#6-config--observability).
 
 ---
 
-## REST API
+## API
 
-| Method & path | What it does |
+| Method & path | |
 |---|---|
-| `POST /api/v1/documents/ingest` | Ingest `{doc_id, text, metadata?, replication_factor?}` |
-| `POST /api/v1/documents/upload` | Multipart upload of `.txt`/`.md`/`.pdf` (`file`, optional `doc_id`, `replication_factor`, `metadata` JSON) |
-| `GET /api/v1/documents` | Document catalog: version, chunks, metadata, replicas, replication status (`ok` / `under_replicated` / `over_replicated`) |
-| `GET /api/v1/documents/{doc_id}` | One document with its chunk texts |
-| `DELETE /api/v1/documents/{doc_id}` | Delete everywhere |
-| `POST /api/v1/query` | Answer + sources + per-shard telemetry |
-| `POST /api/v1/query/stream` | Same, as Server-Sent Events: `retrieval` → `token`… (`reset`) → `done` (or `error`) |
-| `GET /api/v1/cluster/status` | Nodes, health, ring share, faults, last repair |
-| `GET /api/v1/cluster/events` | SSE stream: `cluster_status` every heartbeat, `node_down`/`node_up`, `repair_completed`, `document_ingested`/`document_deleted`, `fault_injected` |
+| `POST /api/v1/documents/ingest` · `POST /api/v1/documents/upload` | Ingest text or a file (`replication_factor`, `write_quorum`) |
+| `GET /api/v1/documents` · `GET/DELETE /api/v1/documents/{id}` | Catalog with replica placement; chunks; delete everywhere |
+| `POST /api/v1/query` · `POST /api/v1/query/stream` | Answer, sources, `citations` and per-shard telemetry (stream: SSE `retrieval` → `token`… → `done`) |
+| `GET /api/v1/cluster/status` · `GET /api/v1/cluster/events` | Topology, health, leader, last repair; live SSE event feed |
+| `POST /api/v1/cluster/nodes` · `DELETE /api/v1/cluster/nodes/{id}` | Add a shard at runtime; drain and remove one |
 | `POST /api/v1/cluster/repair` | Run a repair pass now |
-| `GET /api/v1/chaos`, `POST /api/v1/chaos/shards/{id}` | Dev-only: `{"mode": "down" \| "slow" \| "wipe" \| "none", "latency_ms"}` |
+| `POST /api/v1/chaos/shards/{id}` | Dev-only fault injection: `down`, `slow`, `wipe`, `none` |
 
-Try streaming from a terminal:
 ```bash
-curl -N -X POST localhost:8000/api/v1/query/stream -H 'content-type: application/json' -d '{"query":"what is consistent hashing?"}'
-curl -N localhost:8000/api/v1/cluster/events
+curl -N -X POST localhost:8000/api/v1/query/stream -H 'content-type: application/json' \
+     -d '{"query": "what does error TLS-HANDSHAKE-42 mean?", "mode": "hybrid"}'
 ```
 
 ---
 
-## Verification & Testing
+## Tests and benchmarks
 
-### 1. Run Unit & Integration Test Suite
 ```bash
-python -m pytest -v   # pytest.ini points at tests/unit and tests/integration
-```
-
-### 2. Run Automated Chaos Test (Shard Crash During Queries, Recovery & Repair)
-```bash
-python tests/chaos/chaos_test.py
-```
-
-### 3. Run Performance Load Test (Locust)
-```bash
+python -m pytest tests/unit tests/integration          # 85 tests: ring, stores, repair, quorum, snapshots, multi-coordinator, API
+python tests/chaos/chaos_test.py                        # real shard processes, SIGKILL during queries
+(cd frontend && npm test)                               # 21 component tests (vitest + Testing Library)
+python -m evaluation.run_eval --dataset scifact --mode hybrid-rerank   # downloads SciFact on first run
+python -m evaluation.ann_benchmark --size 200000
 locust -f tests/load/locustfile.py --host=http://localhost:8000
 ```
 
+CI (GitHub Actions) runs the Python suite, the chaos test, the mini benchmark (posted to the job summary), the frontend
+typecheck, tests and build, and builds both Docker images.
+
 ---
 
-## Interview Deep Dive & Talking Points
+## Design decisions and trade-offs
 
-### CAP Theorem Tradeoffs
-- **AP Bias (Availability over Consistency)**: Distributed search engines prioritize returning low-latency partial results over blocking queries for strict global linearizability.
-- **Why reads broadcast**: a semantic query isn't keyed by `doc_id`, so it can't be routed to a single replica set. Every healthy shard is searched, replica hits are de-duplicated, and losing one replica only costs that shard's latency budget. Versions on every chunk let the merge drop results from a stale replica.
-- **Eventual consistency for writes**: a write succeeds if at least one target shard acks; the repair loop converges the remaining replicas.
+- **AP over CP for reads.** A semantic query can't be routed by key, so it's broadcast. Replicas make any single shard
+  optional, versions let the merge discard stale copies, and degraded answers are never cached.
+- **Last-writer-wins by coordinator version.** Simple and safe with one coordinator; versions are strictly increasing per
+  coordinator. With several coordinators, ordering depends on their clocks being in sync (documented limitation).
+- **Rank fusion, not score fusion.** BM25 scores depend on each shard's local term statistics and aren't comparable across
+  shards or with cosine similarity; RRF only uses ranks.
+- **Digests instead of full listings.** XOR digests per hash bucket are order-independent and cheap to compute. The
+  baseline is taken at the *start* of a clean pass, so changes made during the pass are always re-checked. A full pass still
+  runs on membership changes and every 10th pass.
+- **Skipping stragglers only when it's provably safe.** Only after a clean repair, with no repair pending, and only once the
+  responders intersect every replica set of the ring.
+- **Leader lease instead of consensus.** Only background repair needs a single owner, and repair is idempotent, so a Redis
+  lease (`SET NX PX`) is enough. A brief overlap of two leaders is harmless.
 
-### Consistent Hashing vs Static `hash % N`
-- Under static `hash % N`, adding a single node causes $\frac{N-1}{N}$ (e.g. $75\%-90\%$) of all keys to re-map, causing massive cache misses and network re-indexing storms.
-- Consistent hashing with virtual nodes ensures only $\frac{1}{N}$ ($\sim 25\%-33\%$) of keys migrate to the new node, keeping ring distribution balanced within $\pm 2\%$.
-
-### Production Scaling Considerations (100x Growth)
-- **Ingestion Queue**: Ingest is synchronous today; at higher scale it would move behind a durable log such as **Apache Kafka**.
-- **Vector Storage**: In-memory FAISS per container transitions to distributed ANN indices (HNSW / IVF-PQ in Milvus / Pinecone).
-- **Metadata & durability**: Shard indexes and metadata live in process memory today (repair restores lost replicas from surviving copies); next step is snapshotting to disk and a metadata store such as PostgreSQL.
+Known gaps and their severity are tracked in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md). The main ones: no WAL (a
+shard can lose up to one snapshot interval of writes that only it acknowledged), cross-coordinator clock skew, BM25 scoring
+in pure Python, and exact search by default.

@@ -10,9 +10,12 @@
   a cluster event stream (SSE), and dev-only chaos endpoints.
 - UI rework done on branch `ui-rework`; the user committed it as `f25cd8c` + `6bf9cf4`, and the 41-44 follow-ups as `8a67a87` (pushed to `origin/ui-rework`; not merged into `main`).
 - 2026-11-28: **Phase B written** on branch `phase-b-robustness` (off `ui-rework`): shard snapshots, tombstones + node registry in Redis, write quorum, runtime add/drain of shards. Uncommitted. **Verified 2026-11-30**: 42 pytest pass + chaos script passes. Committed 2026-12-04 as `15ad88d` (not pushed).
-- 2026-12-04: **Phase C started** on branch `phase-c-retrieval` (off `phase-b-robustness`): retrieval benchmark in `evaluation/` (step 0 of Phase C). Uncommitted.
+- 2026-12-04: **Phases C, D, E done** on branch `phase-c-retrieval` (off `phase-b-robustness`), committed step by step, merged into local `main`
+  (nothing pushed). C: benchmark, hybrid BM25+RRF, cross-encoder re-rank, citations, sentence chunking, HNSW. D: OTLP + Jaeger + Grafana,
+  CI workflow, CORS/size/rate limits. E: digest repair, leader lease + state sync, tail-tolerant reads. UI: add/drain shards, search mode picker.
+  Tests: 85 pytest + 21 vitest + chaos script pass.
 - UI follow-ups done (issues 41-44): optional `API_KEY` auth + sign-in screen, saved chat history, narrow-screen shard panel, component tests.
-- Tests: 30 pytest tests pass (19 before Phase A), plus 16 vitest tests in `frontend/` (`npm test`) (`python -m pytest`), plus the chaos script (`python tests/chaos/chaos_test.py`). An end-to-end HTTP smoke test (3 shard processes + uvicorn) also passed.
+- (older) Tests: 30 pytest tests pass (19 before Phase A), plus 16 vitest tests in `frontend/` (`npm test`) (`python -m pytest`), plus the chaos script (`python tests/chaos/chaos_test.py`). An end-to-end HTTP smoke test (3 shard processes + uvicorn) also passed.
 - Git: the fixes are committed as `7a8c141` on branch `fix-known-issues` (off `main` @ `621471e`). Phase A work is **uncommitted**
   on branch `phase-a-ui-backend`, which branches from `fix-known-issues`. Nothing is pushed to `origin` (github.com/saksham101s/Distributed-rag-system).
   The parent folder `~/Documents/Distributed-rag-system/` is not a repo; the repo is the inner `Distributed-rag-system/`.
@@ -41,19 +44,19 @@
 7. Keep tombstones and node registry in Redis so a coordinator restart doesn't lose them.
 8. Configurable write quorum `W` (default 1). Return 502/`partial` when fewer than W shards ack.
 
-**Phase C: retrieval quality** (in progress 2026-12-04)
+**Phase C: retrieval quality** ✅ 2026-12-04
 0. ✅ Retrieval benchmark (`evaluation/`): mini set + BEIR SciFact, Recall@k / MRR@10 / nDCG@10, `--mode` for before/after rows.
 9. Deterministic chunk ids (`doc_id#chunk_index`) and sentence/token-aware chunking.
 10. Hybrid retrieval (BM25 + vectors) and an optional cross-encoder re-ranker. Add a small eval set (recall@k) to measure it.
 11. Optional ANN index per shard (HNSW / IVF) behind a config flag (issue 32).
 12. Citations: number sources in the prompt, return the cited source ids with the answer.
 
-**Phase D: ops**
+**Phase D: ops** ✅ 2026-12-04
 13. OTLP exporter plus Jaeger and Grafana in docker-compose, with a Grafana dashboard for the existing metrics (issue 36).
 14. CI: GitHub Actions running pytest + the chaos script.
 15. API key auth, CORS allow-list, request size limits (issue 34).
 
-**Phase E: scale-out (stretch)**
+**Phase E: scale-out (stretch)** ✅ 2026-12-04 (hedged reads = straggler skipping instead)
 16. Multiple coordinators sharing state (Redis/etcd), and leader-only repair.
 17. Merkle/digest-based repair instead of listing every doc (issue 30); hedged reads (issue 31).
 
@@ -61,7 +64,11 @@
 Views: chat with streamed answers and source cards (shard badges, scores), document manager (upload, list, delete, placement),
 live cluster topology (ring view, node health, vector counts, repair activity), and per-query telemetry (per-shard latency, degraded flag).
 
-## Retrieval baselines (vector only, all-MiniLM-L6-v2, 500/50 char chunks, 3 shards rf=2, 50 chunk candidates)
+## Retrieval results (2026-12-04; full tables: `python -m evaluation.summarize`, raw JSON in `evaluation/results/`)
+SciFact nDCG@10: vector 0.675 → hybrid (sentence chunks) 0.694 → vector + re-rank 0.713; HNSW = flat quality (0.693).
+ANN 200k: flat p50 13.1 ms vs HNSW ef64 0.13 ms, recall 1.000.
+
+### Original baselines (vector only, all-MiniLM-L6-v2, 500/50 char chunks, 3 shards rf=2, 50 chunk candidates)
 | Dataset | Recall@1 | Recall@5 | Recall@10 | MRR@10 | nDCG@10 | Notes |
 |---|---|---|---|---|---|---|
 | mini (22 docs, 46 q) | 0.891 | 0.989 | 1.000 | 0.953 | 0.961 | keyword R@1 0.933, paraphrase R@1 0.871 |
@@ -88,6 +95,13 @@ live cluster topology (ring view, node health, vector counts, repair activity), 
 | 2026-11-28 | Added runtime `POST/DELETE /cluster/nodes` (drain = leave ring → repair → unregister) | A persisted "node registry" needs a way to change membership; drain reuses the repair loop |
 | 2026-12-04 | Benchmark = BEIR format; built-in handwritten `mini` set for tests/CI + public SciFact for headline numbers | Mini is fast and hermetic; a public benchmark makes README numbers credible and comparable |
 | 2026-12-04 | The benchmark runs the real coordinator + in-process gRPC shards, scoring docs by their best chunk | Measures what users get (chunking, replication, merge), not a shortcut path |
+| 2026-12-04 | Hybrid = per-shard BM25 + coordinator RRF (k=60), on by default; re-rank opt-in via `RERANK_MODEL` | BM25 scores aren't comparable across shards; rank fusion is. Re-rank is the biggest gain but ~0.8 s/query on CPU |
+| 2026-12-04 | Chunk ids `doc_id#i`, sentence chunking default | Deterministic ids make upserts and repair diffs stable; sentence chunks help hybrid |
+| 2026-12-04 | HNSW soft deletes + compaction (20% dead, before snapshots); flat stays default | FAISS HNSW can't remove; flat is exact and fast enough at demo scale |
+| 2026-12-04 | Repair: per-bucket XOR digests, baseline taken at pass start, full pass on membership change / every 10th | Quiet clusters cost O(buckets); start-of-pass baseline can't miss concurrent writes |
+| 2026-12-04 | Multi-coordinator via Redis lease (`SET NX PX`) for repair only, not consensus | Repair is idempotent and version-guarded, so brief double leadership is harmless |
+| 2026-12-04 | Skip stragglers only when responders cover every ring replica set and the last repair was clean | Lower tail latency without silently missing docs in the normal case (caveat: issue 55) |
+| 2026-12-04 | Benchmark embeds through an on-disk cache keyed by model + text | CPU embedding dominates benchmark time; cache makes the matrix re-runnable |
 | 2026-10-29 | Proto regenerated with grpcio-tools 1.85 ⇒ requires grpcio ≥ 1.85, protobuf ≥ 7.35.1 | Generated code enforces these minimums at import |
 
 ## Session log
@@ -99,3 +113,4 @@ live cluster topology (ring view, node health, vector counts, repair activity), 
 - **2026-11-28**: User asked for an overview and next steps, then "move to phase B and if everything goes correct then move to phase C". New branch `phase-b-robustness`. Added `FAISSVectorStore.save/load` + dirty tracking, shard `snapshot_path`/`--snapshot-dir`, the snapshot loop and SIGTERM-safe shutdown, `coordinator/state_store.py` (Redis-backed tombstones + node registry, shared `connect_redis`), `WRITE_QUORUM`/`write_quorum`, `TOMBSTONE_TTL_SECONDS`, `POST/DELETE /cluster/nodes`, and compose volumes (+ Redis AOF). Tests: `tests/unit/test_persistence_units.py`, `tests/integration/test_robustness.py`, `tests/fakes.py`. Logged issues 46-50; resolved 5, 27, 29. The parent `.venv` is empty (no pip) and downloading uv was blocked, so the tests hadn't run when this entry was written.
 - **2026-11-30**: User asked for an overview, remaining work and upgrade ideas, then a Q&A. Answers: Claude sets up the env; next = Phase C, CI, merge to main + README, add/drain UI; goal = portfolio. Built the parent `.venv` with system pip (see Current status). Phase B verified: 42 pytest pass, chaos script passes. No code changes.
 - **2026-12-04**: User said yes: committed Phase B as `15ad88d` on `phase-b-robustness`. New branch `phase-c-retrieval`: added `evaluation/` (datasets, metrics, runner, mini set of 22 docs / 46 queries, results), `tests/unit/test_eval_metrics.py`, `tests/integration/test_retrieval_quality.py`. Baselines recorded above. 49 pytest pass. Logged issues 51-52. Not committed.
+- **2026-12-04 (cont.)**: User authorized autonomous completion of all phases with local commits ("complete all the phase after that we will talk about the project in depth"). Commits on `phase-c-retrieval`: `da722aa` benchmark, `2a8a8b8` hybrid, `14e9fa3` re-rank/citations/embedding cache, `a019282` chunking + HNSW, `766e5fe` Phase D, `7df7e5c` Phase E, `7117c77` UI, then docs/README/results. Full SciFact matrix + 200k ANN benchmark run; added `evaluation/summarize.py`. README rewritten for the portfolio (results tables, mermaid architecture, trade-offs). Resolved issues 30, 31, 32, 36, 49, 52; logged 53-57. Merged into local `main`. Not pushed.
