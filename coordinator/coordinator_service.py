@@ -4,6 +4,7 @@ import sys
 # Ensure project root is in sys.path for direct script execution
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+import hashlib
 import hmac
 import json
 import logging
@@ -610,7 +611,7 @@ async def lifespan(app: FastAPI):
     await coordinator.close()
 
 
-setup_telemetry(config.TRACING_EXPORTER)
+setup_telemetry(config.TRACING_EXPORTER, service_name="rag-coordinator")
 instrument_grpc_client()
 
 app = FastAPI(
@@ -641,13 +642,65 @@ async def require_api_key(request: Request, call_next):
     return await call_next(request)
 
 
-# Added after the auth middleware so it wraps it, and 401s still carry CORS headers
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+class RateLimiter:
+    """Per-client token bucket: `per_minute` requests, refilled continuously. In memory (one coordinator)."""
+
+    def __init__(self, per_minute: int):
+        self.per_minute = per_minute
+        self._buckets: Dict[str, Tuple[float, float]] = {}  # client -> (tokens, last refill time)
+
+    def allow(self, client: str, now: Optional[float] = None) -> Tuple[bool, float]:
+        """Returns (allowed, seconds until the next token)."""
+        if self.per_minute <= 0:
+            return True, 0.0
+        now = time.monotonic() if now is None else now
+        rate = self.per_minute / 60.0
+        tokens, last = self._buckets.get(client, (float(self.per_minute), now))
+        tokens = min(float(self.per_minute), tokens + (now - last) * rate)
+        if tokens >= 1.0:
+            self._buckets[client] = (tokens - 1.0, now)
+            return True, 0.0
+        self._buckets[client] = (tokens, now)
+        if len(self._buckets) > 10_000:  # forget idle clients
+            self._buckets = {c: v for c, v in self._buckets.items() if now - v[1] < 120}
+        return False, (1.0 - tokens) / rate
+
+
+rate_limiter = RateLimiter(config.RATE_LIMIT_PER_MINUTE)
+RATE_LIMITED_PATHS = ("/api/v1/query", "/api/v1/query/stream")
+UPLOAD_PATH = "/api/v1/documents/upload"
+
+
+@app.middleware("http")
+async def limit_requests(request: Request, call_next):
+    """413 for oversized bodies (by Content-Length), 429 when a client exceeds RATE_LIMIT_PER_MINUTE on queries."""
+    if request.method in ("POST", "PUT", "PATCH"):
+        limit_mb = config.MAX_UPLOAD_MB + 1 if request.url.path == UPLOAD_PATH else config.MAX_REQUEST_MB
+        try:
+            length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+        if length > limit_mb * 1024 * 1024:
+            return JSONResponse(status_code=413, content={"detail": f"Request body is larger than {limit_mb:g} MB."})
+    if request.method == "POST" and request.url.path in RATE_LIMITED_PATHS:
+        client = _presented_key(request) or (request.client.host if request.client else "unknown")
+        allowed, retry_after = rate_limiter.allow(hashlib.sha256(client.encode()).hexdigest())
+        if not allowed:
+            return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded; slow down."},
+                                headers={"Retry-After": str(max(1, int(retry_after + 0.999)))})
+    return await call_next(request)
+
+
+# Added after the other middleware so it wraps them, and 401/413/429 responses still carry CORS headers.
+# No origins configured = no CORS headers: the UI is served from the same origin (or proxied by Vite in dev).
+_cors_origins = [o.strip() for o in config.CORS_ORIGINS.split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "X-API-Key", "Content-Type"],
+    )
 
 # Mount Prometheus metrics exporter route
 app.mount("/metrics", make_asgi_app())
@@ -675,7 +728,7 @@ class IngestDocResponse(BaseModel):
 
 
 class DistributedQueryRequest(BaseModel):
-    query: str
+    query: str = Field(max_length=2000)
     top_k: int = Field(default=config.DEFAULT_TOP_K, ge=1, le=50)
     mode: Optional[Literal["vector", "hybrid"]] = None  # default RETRIEVAL_MODE
     rerank: Optional[bool] = None  # default: on when RERANK_MODEL is set

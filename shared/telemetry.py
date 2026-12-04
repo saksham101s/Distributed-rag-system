@@ -42,18 +42,27 @@ RAG_REPAIR_COPIES = Counter(
 )
 
 
-def setup_telemetry(exporter: str = "none"):
-    """Installs the OpenTelemetry tracer provider. exporter: "none" (spans are created, not exported) or "console"."""
+def setup_telemetry(exporter: str = "none", service_name: str = "rag"):
+    """Installs the OpenTelemetry tracer provider.
+
+    exporter: "none" (spans are created, not exported), "console", or "otlp" (OTLP/gRPC to
+    OTEL_EXPORTER_OTLP_ENDPOINT, default http://localhost:4317, e.g. Jaeger or an OTel collector).
+    """
     try:
         from opentelemetry import trace
+        from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 
-        provider = TracerProvider()
+        provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
         if exporter == "console":
             provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
+        elif exporter == "otlp":
+            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+            # Endpoint and headers come from the standard OTEL_EXPORTER_OTLP_* env vars
+            provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(insecure=True)))
         trace.set_tracer_provider(provider)
-        logger.info(f"OpenTelemetry tracing provider initialized (exporter={exporter}).")
+        logger.info(f"OpenTelemetry tracing provider initialized (exporter={exporter}, service={service_name}).")
     except Exception as e:
         logger.warning(f"OpenTelemetry initialization notice: {e}")
 

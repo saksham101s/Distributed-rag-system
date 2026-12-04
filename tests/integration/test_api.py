@@ -197,9 +197,41 @@ async def test_api_key_auth(api, monkeypatch):
     # The query-string key is only for the event stream (EventSource can't set headers)
     assert (await client.get("/api/v1/cluster/status?api_key=s3cret")).status_code == 401
     assert (await client.get("/api/v1/cluster/events")).status_code == 401
-    # Preflight still works without a key
-    pre = await client.options("/api/v1/query", headers={"Origin": "http://x", "Access-Control-Request-Method": "POST"})
-    assert pre.status_code == 200
+    # Preflight from an allowed origin still works without a key; other origins get no CORS grant
+    pre = await client.options("/api/v1/query", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"})
+    assert pre.status_code == 200 and pre.headers["access-control-allow-origin"] == "http://localhost:5173"
+    other = await client.options("/api/v1/query", headers={"Origin": "http://evil.test", "Access-Control-Request-Method": "POST"})
+    assert "access-control-allow-origin" not in other.headers
 
     monkeypatch.setattr(config, "API_KEY", "")
     assert (await client.get("/api/v1/cluster/status")).status_code == 200
+
+
+async def test_oversized_json_body_is_rejected(api, monkeypatch):
+    client, _, _ = api
+    monkeypatch.setattr(config, "MAX_REQUEST_MB", 0.01)  # ~10 KB
+    r = await client.post("/api/v1/documents/ingest", json={"doc_id": "big", "text": "x" * 20_000})
+    assert r.status_code == 413
+    assert (await client.post("/api/v1/query", json={"query": "q" * 2001})).status_code == 422
+
+
+async def test_query_rate_limit(api, monkeypatch):
+    client, _, _ = api
+    monkeypatch.setattr(svc, "rate_limiter", svc.RateLimiter(per_minute=2))
+    await _ingest(client, "doc_raft", "Raft elects a leader and replicates a log to followers.")
+    codes = [(await client.post("/api/v1/query", json={"query": "raft?"})).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    limited = await client.post("/api/v1/query", json={"query": "raft?"})
+    assert int(limited.headers["retry-after"]) >= 1
+    # Other clients (here: another API key) have their own bucket; non-query routes aren't limited
+    assert (await client.post("/api/v1/query", json={"query": "raft?"}, headers={"X-API-Key": "other"})).status_code == 200
+    assert (await client.get("/api/v1/cluster/status")).status_code == 200
+
+
+def test_rate_limiter_refills_over_time():
+    limiter = svc.RateLimiter(per_minute=60)  # one token per second
+    assert all(limiter.allow("c", now=0.0)[0] for _ in range(60))
+    allowed, wait = limiter.allow("c", now=0.0)
+    assert not allowed and 0.9 < wait <= 1.0
+    assert limiter.allow("c", now=1.5)[0]
+    assert svc.RateLimiter(per_minute=0).allow("c")[0]

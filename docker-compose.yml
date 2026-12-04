@@ -19,11 +19,17 @@ services:
       - WRITE_QUORUM=${WRITE_QUORUM:-1}
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
       - API_KEY=${API_KEY:-}
+      - RETRIEVAL_MODE=${RETRIEVAL_MODE:-hybrid}
+      - RERANK_MODEL=${RERANK_MODEL:-}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - TRACING_EXPORTER=otlp
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
     depends_on:
       - shard_0
       - shard_1
       - shard_2
       - redis
+      - jaeger
 
   shard_0:
     build:
@@ -35,6 +41,9 @@ services:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
       - SNAPSHOT_DIR=/data
       - SNAPSHOT_INTERVAL_SECONDS=10
+      - INDEX_TYPE=${INDEX_TYPE:-flat}
+      - TRACING_EXPORTER=otlp
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
     volumes:
       - shard_0_data:/data
     stop_grace_period: 15s
@@ -51,6 +60,9 @@ services:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
       - SNAPSHOT_DIR=/data
       - SNAPSHOT_INTERVAL_SECONDS=10
+      - INDEX_TYPE=${INDEX_TYPE:-flat}
+      - TRACING_EXPORTER=otlp
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
     volumes:
       - shard_1_data:/data
     stop_grace_period: 15s
@@ -67,6 +79,9 @@ services:
       - CHAOS_ENABLED=${CHAOS_ENABLED:-false}
       - SNAPSHOT_DIR=/data
       - SNAPSHOT_INTERVAL_SECONDS=10
+      - INDEX_TYPE=${INDEX_TYPE:-flat}
+      - TRACING_EXPORTER=otlp
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
     volumes:
       - shard_2_data:/data
     stop_grace_period: 15s
@@ -90,6 +105,33 @@ services:
       - "9090:9090"
     volumes:
       - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml
+
+  # Traces: coordinator -> shard spans over OTLP/gRPC. UI on http://localhost:16686
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: rag_jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+
+  # Dashboards (Prometheus + Jaeger datasources provisioned). UI on http://localhost:3000 (anonymous viewer)
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: rag_grafana
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/rag-overview.json
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - jaeger
 
 volumes:
   shard_0_data:

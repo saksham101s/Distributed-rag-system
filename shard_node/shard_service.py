@@ -244,7 +244,7 @@ async def _snapshot_loop(servicer: VectorStoreServicer, interval: float):
 
 async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DIR):
     """Starts the gRPC AsyncIO server for the shard node; on SIGINT/SIGTERM drains RPCs and writes a final snapshot."""
-    setup_telemetry(config.TRACING_EXPORTER)
+    setup_telemetry(config.TRACING_EXPORTER, service_name=f"rag-{shard_id}")
     instrument_grpc_server()
     server = grpc.aio.server()
     snapshot_path = os.path.join(snapshot_dir, f"{shard_id}.npz") if snapshot_dir else None

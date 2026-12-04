@@ -80,6 +80,12 @@ class SystemConfig(BaseModel):
     # Optional shared API key. When set, every /api/v1 route needs `Authorization: Bearer <key>` or `X-API-Key: <key>`
     # (or `?api_key=` on GET /cluster/events, since EventSource can't send headers). Empty means no auth (dev default).
     API_KEY: str = os.getenv("API_KEY", "")
+    # Comma-separated browser origins allowed to call the API cross-origin; "" = same-origin only, "*" = any
+    CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "")
+    # Largest JSON request body (uploads use MAX_UPLOAD_MB instead)
+    MAX_REQUEST_MB: float = float(os.getenv("MAX_REQUEST_MB", "2"))
+    # Queries per minute per client (API key, else IP) on /query and /query/stream; 0 = unlimited
+    RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "0"))
 
     def shard_nodes(self) -> List[Tuple[str, str, int]]:
         """Parses SHARD_NODES into (shard_id, host, port) tuples."""

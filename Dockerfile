@@ -31,6 +31,9 @@ ARG EMBEDDING_MODEL_NAME=all-MiniLM-L6-v2
 ENV EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME}
 # Pre-download the embedding model so the first request doesn't wait on a ~90MB download
 RUN python -c "import os; from sentence_transformers import SentenceTransformer; SentenceTransformer(os.environ['EMBEDDING_MODEL_NAME'])"
+# Optional: bake the cross-encoder too (docker build --build-arg RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2)
+ARG RERANK_MODEL=
+RUN if [ -n "$RERANK_MODEL" ]; then python -c "from sentence_transformers import CrossEncoder; CrossEncoder('$RERANK_MODEL')"; fi
 COPY . .
 COPY --from=ui /ui/dist frontend/dist
 EXPOSE 8000
