@@ -14,6 +14,12 @@
   (nothing pushed). C: benchmark, hybrid BM25+RRF, cross-encoder re-rank, citations, sentence chunking, HNSW. D: OTLP + Jaeger + Grafana,
   CI workflow, CORS/size/rate limits. E: digest repair, leader lease + state sync, tail-tolerant reads. UI: add/drain shards, search mode picker.
   Tests: 85 pytest + 21 vitest + chaos script pass.
+- 2026-12-04 (known-gaps pass): CI fixed (mini eval set was gitignored) and every open known issue resolved or reduced to a
+  documented limit (see KNOWN_ISSUES "known-gaps pass"): shard WAL, shared Redis version counter + events + repair marker,
+  Redis reconnect, tombstone retention while shards are down, roles + stream tokens, batch ingest, catalog cache, .docx/.html,
+  real chaos `down`, HA compose profile (2 coordinators + nginx), compose smoke test + Playwright e2e in CI, FAISS_THREADS=1
+  (hybrid p50 60 → 12 ms). Tests: 107 pytest + 21 vitest + 3 Playwright + chaos (9 phases) pass locally. Local commits on `main`
+  after `5d3a14e` are **not pushed**; the compose CI job has never run (no Docker locally).
 - UI follow-ups done (issues 41-44): optional `API_KEY` auth + sign-in screen, saved chat history, narrow-screen shard panel, component tests.
 - (older) Tests: 30 pytest tests pass (19 before Phase A), plus 16 vitest tests in `frontend/` (`npm test`) (`python -m pytest`), plus the chaos script (`python tests/chaos/chaos_test.py`). An end-to-end HTTP smoke test (3 shard processes + uvicorn) also passed.
 - Git: the fixes are committed as `7a8c141` on branch `fix-known-issues` (off `main` @ `621471e`). Phase A work is **uncommitted**
@@ -102,6 +108,13 @@ ANN 200k: flat p50 13.1 ms vs HNSW ef64 0.13 ms, recall 1.000.
 | 2026-12-04 | Multi-coordinator via Redis lease (`SET NX PX`) for repair only, not consensus | Repair is idempotent and version-guarded, so brief double leadership is harmless |
 | 2026-12-04 | Skip stragglers only when responders cover every ring replica set and the last repair was clean | Lower tail latency without silently missing docs in the normal case (caveat: issue 55) |
 | 2026-12-04 | Benchmark embeds through an on-disk cache keyed by model + text | CPU embedding dominates benchmark time; cache makes the matrix re-runnable |
+| 2026-12-04 | Shard WAL (length+crc32 framed JSON, fsync per write, rotate at snapshot, replay by seq) instead of shorter snapshot intervals | Makes an acked write durable on that shard without rewriting the index per write |
+| 2026-12-04 | Versions from a Redis WATCH/MULTI counter, not Lua | Lua numbers are doubles and lose precision on 64-bit time_ns values |
+| 2026-12-04 | StateStore keeps a full memory copy; Redis authoritative when reachable; writes the copy back on reconnect | Survives Redis blips without losing tombstones; other coordinators' clears still propagate |
+| 2026-12-04 | `FAISS_THREADS=1` | FAISS's OpenMP pool spun against the BM25/gRPC threads; single-threaded search is 5x faster at this scale |
+| 2026-12-04 | Roles via `API_KEYS` + HMAC stream tokens, not OAuth | Covers least privilege and keys-in-URLs without an identity provider |
+| 2026-12-04 | HA in compose via profile `ha` (nginx, 2 coordinators); default compose stays single-coordinator | Keeps the simple path simple; the HA path is exercised by CI |
+| 2026-12-04 | Not adopted: int8 re-ranker quantization (only 12% faster), concurrent embedding (30% slower) | Measured, not worth it |
 | 2026-10-29 | Proto regenerated with grpcio-tools 1.85 ⇒ requires grpcio ≥ 1.85, protobuf ≥ 7.35.1 | Generated code enforces these minimums at import |
 
 ## Session log
@@ -114,3 +127,4 @@ ANN 200k: flat p50 13.1 ms vs HNSW ef64 0.13 ms, recall 1.000.
 - **2026-11-30**: User asked for an overview, remaining work and upgrade ideas, then a Q&A. Answers: Claude sets up the env; next = Phase C, CI, merge to main + README, add/drain UI; goal = portfolio. Built the parent `.venv` with system pip (see Current status). Phase B verified: 42 pytest pass, chaos script passes. No code changes.
 - **2026-12-04**: User said yes: committed Phase B as `15ad88d` on `phase-b-robustness`. New branch `phase-c-retrieval`: added `evaluation/` (datasets, metrics, runner, mini set of 22 docs / 46 queries, results), `tests/unit/test_eval_metrics.py`, `tests/integration/test_retrieval_quality.py`. Baselines recorded above. 49 pytest pass. Logged issues 51-52. Not committed.
 - **2026-12-04 (cont.)**: User authorized autonomous completion of all phases with local commits ("complete all the phase after that we will talk about the project in depth"). Commits on `phase-c-retrieval`: `da722aa` benchmark, `2a8a8b8` hybrid, `14e9fa3` re-rank/citations/embedding cache, `a019282` chunking + HNSW, `766e5fe` Phase D, `7df7e5c` Phase E, `7117c77` UI, then docs/README/results. Full SciFact matrix + 200k ANN benchmark run; added `evaluation/summarize.py`. README rewritten for the portfolio (results tables, mermaid architecture, trade-offs). Resolved issues 30, 31, 32, 36, 49, 52; logged 53-57. Merged into local `main`. Not pushed.
+- **2026-12-04 (known gaps)**: User reported CI failing ("Backend tests + chaos + retrieval gate", screenshot in untracked `problem/`) and asked to fix it and resolve all known gaps before an in-depth discussion. Cause: `.gitignore` `data/` also ignored `evaluation/data/mini`; anchored to `/data/`. Bumped actions off Node 20. Then commits: perf (FAISS threads, vectorized BM25), WAL + shared versions/events + Redis reconnect + tombstone retention, batch ingest/embedding cache/catalog cache/docx+html, roles + stream tokens + shared rate limit, chaos real listener close, HA compose + `/healthz` + compose smoke + Playwright e2e in CI. redis-py retries disabled (test suite 3m22s → ~30 s). Re-ran the benchmark matrix. Not pushed.

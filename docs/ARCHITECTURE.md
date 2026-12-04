@@ -1,7 +1,7 @@
 # Architecture — Distributed RAG System
 
 > Source of truth for *how the code works today*. Keep it in sync with the code.
-> Last verified against code: 2026-12-04 (branch `phase-c-retrieval`: Phase C retrieval quality, Phase D ops, Phase E scale-out, UI follow-ups).
+> Last verified against code: 2026-12-04 (known-gaps pass: WAL, shared versions/events, Redis reconnect, roles + stream tokens, HA compose, Playwright e2e).
 
 ## 1. What it is
 
@@ -36,7 +36,7 @@ Coordinator (coordinator/coordinator_service.py)
    ├─ LLMGenerator (shared/llm.py)  mock | gemini | claude (run via asyncio.to_thread)
    ├─ heartbeat loop + repair loop (CoordinatorState)
    ├─ EventBus (coordinator/events.py)                 ← SSE fan-out of cluster events
-   ├─ text extraction (shared/text_extraction.py)      ← .txt/.md/.pdf uploads
+   ├─ text extraction (shared/text_extraction.py)      ← .txt/.md/.pdf/.docx/.html uploads
    └─ Prometheus /metrics + OpenTelemetry (shared/telemetry.py)
    │ gRPC (proto_gen/vector_service.proto)
    ▼
@@ -52,7 +52,11 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `coordinator/scatter_gather.py` | `ScatterGatherEngine.execute_scatter_gather(query_vector, stubs, top_k, query_text, mode, candidates, covered)`: parallel `SearchVector` collected with `asyncio.wait` as they finish, per-shard timeout, observes `rag_shard_request_duration_seconds`; once `covered(responded)` is true the rest get `STRAGGLER_GRACE_MS` then are cancelled (`status: skipped`). `merge_results()` (static): drop stale doc versions (optionally against a shared `latest_version`) → dedup by `chunk_id` → score threshold (vector list only) → sort by `score` or `keyword_score` → top_k. `rrf_fuse()` (static): reciprocal rank fusion of ranked lists (`fused_score`). |
 | `coordinator/state_store.py` | `StateStore`: tombstones (`rag:tombstones` hash) and node-registry overrides (`rag:nodes` hash: `{address}` or `{removed: true}`) in Redis, memory fallback; `backend` = redis\|memory. Leader lease `acquire_lease(owner, ttl_ms)` (`rag:leader`, `SET NX PX`, renewed by the holder; always true without Redis), `lease_holder`, `release_lease`. `connect_redis(component)` (also used by the cache). `merge_node_registry(SHARD_NODES, overrides)`. |
 | `coordinator/cache.py` | `QueryCache`: key `rag:cache:g{generation}:md5(lower(query)_top{k}_{mode})` (mode = `vector`/`hybrid`, `+rerank`), TTL `CACHE_TTL_SECONDS`. `invalidate_all()` = `INCR rag:cache:generation` (O(1)). |
-| `coordinator/baseline_rag.py` | Standalone single-node RAG FastAPI app (no shards/gRPC). Reference/benchmark baseline. Also port 8000. |
+| `coordinator/baseline_rag.py` | Standalone single-node RAG FastAPI app (no shards/gRPC). Reference/benchmark baseline. `--port` / `BASELINE_PORT` (8001). |
+| `shared/wal.py` | `WriteAheadLog`: records `>II`(len, crc32) + JSON with `seq`; `append` (fsync), `replay(after_seq)` (truncates a torn tail), `rotate` → `<path>.<seq>.old`, `purge_rotated(up_to_seq)`, `reset`. `encode_vectors`/`decode_vectors` (base64 float32). |
+| `scripts/compose_smoke.py` | Smoke test against `docker compose --profile ha up` (CI): ring, ingest/query on both coordinators + LB, one repair leader, Jaeger services, Grafana dashboard, Prometheus target. |
+| `scripts/e2e_stack.sh`, `frontend/e2e/`, `frontend/playwright.config.ts` | Playwright e2e: 3 shards (50251-3) + coordinator on `E2E_PORT` (8100, mock LLM, chaos on); flows: paste→replicated→cited answer, shard down/recover from the UI, add + drain a shard. |
+| `docker/nginx.conf` | LB for the `ha` compose profile: round robin over both coordinators, `proxy_next_upstream`, SSE unbuffered. |
 | `shard_node/shard_service.py` | `VectorStoreServicer(shard_id, chaos_enabled, snapshot_path)`: loads the snapshot at init (a corrupt one is renamed `*.corrupt-<ts>` and the shard starts empty); `save_snapshot(force)` writes only when the store is dirty. `serve()` runs `_snapshot_loop` every `SNAPSHOT_INTERVAL_SECONDS`, and on SIGINT/SIGTERM stops the server (2s grace) then writes a final snapshot. CLI `--snapshot-dir`. RPCs: IngestVector (per-doc upsert, version-checked), SearchVector (+ BM25 `keyword_results` in hybrid mode), HealthCheck, DeleteDocument, ListDocuments (optional digest-bucket filter), FetchDocument, SetFault, DigestDocuments. Every RPC except SetFault passes `_fault_gate` (down → `UNAVAILABLE`, slow → sleep). Validates embedding dimension; search errors return gRPC status codes. CLI: `--shard-id`, `--port`. |
 | `shared/config.py` | `SystemConfig` read from env vars (§6); `config.shard_nodes()` parses `SHARD_NODES`. Singleton `config`. |
 | `shared/bm25.py` | `tokenize()` (lowercase alphanumerics minus stopwords) and `BM25Index` (Okapi, k1=1.2, b=0.75; inverted index keyed by the store's int ids; `add`/`remove`/`search`). |
@@ -60,9 +64,9 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `shared/digest.py` | `bucket_of(doc_id, n)` (md5, independent of the ring), `doc_hash(doc_id, version)` (blake2b-64), `bucket_digests(docs, n)` → per-bucket XOR digests + counts. |
 | `shared/consistent_hash.py` | `ConsistentHashRing`: MD5 → first 32 bits, vnodes `"{node}#vnode_{i}"`, sorted list + cached hash list for bisect, clockwise walk for distinct replicas. `ring_distribution()` = % of the key space owned (arc length). `replica_sets(rf)` = every distinct rf-node set owning some arc; `covers(nodes, rf)`. |
 | `shared/document_processor.py` | `DocumentChunk` model; `chunk_id_for(doc_id, i)` = `doc_id#i` (deterministic). `DocumentProcessor(chunk_size, chunk_overlap, strategy)`: `sentence` (default, `CHUNK_STRATEGY`) packs whole sentences up to 500 chars with whole-sentence overlap up to 50, word-splits over-long sentences; `fixed` = char windows snapped to spaces. `split_sentences()`. |
-| `shared/embeddings.py` | `EmbeddingsEngine` lazy, thread-safe model load (`EMBEDDING_MODEL_NAME`); `embed_text`, `embed_batch`. Singleton `embeddings_engine`. |
+| `shared/embeddings.py` | `EmbeddingsEngine` lazy, thread-safe model load (`EMBEDDING_MODEL_NAME`); model calls serialized (`_encode_lock`); LRU cache keyed by blake2b(model+text) (`EMBED_CACHE_SIZE`), `cache_hits`/`cache_misses`; `embed_text`, `embed_batch`. Singleton `embeddings_engine`. |
 | `shared/faiss_store.py` | `FAISSVectorStore(dim, shard_id, index_type)`: `IndexIDMap2` over `IndexFlatIP` (`flat`) or `IndexHNSWFlat` (`hnsw`, inner product, `HNSW_*` params; deletes are soft: `_deleted` ids are over-fetched past and filtered, `compact()` rebuilds from live vectors at 20% dead and before every snapshot; a snapshot of the other type is rebuilt on load). `bm25` index kept in sync (rebuilt from chunk text on load); `keyword_search(text, query_vec, k)` (hits carry cosine `score` + `keyword_score`). int-id ↔ chunk, `doc_to_ids`, `docs: doc_id → DocumentInfo(version, replication_factor, chunk_count)`. `upsert_document`, `add_chunks`, `search`, `delete_by_doc_id(below_version)`, `list_documents`, `get_document` (reconstructs embeddings), `count`, `clear`. Raises `ValueError` on dimension mismatch. `save(path)` / `load(path)`: one `.npz` (no pickle) holding `faiss.serialize_index` bytes + JSON metadata (chunks, docs, next_id); written to `path.tmp`, fsynced, renamed. `mutations`/`dirty` track unsaved changes. |
-| `shared/text_extraction.py` | `extract_text(filename, data, content_type)` for .txt/.md/.rst/.csv/.log (UTF-8/UTF-16) and .pdf (pypdf), whitespace-normalized; `UnsupportedFileType`; `doc_id_from_filename()` slug. |
+| `shared/text_extraction.py` | `extract_text(filename, data, content_type)` for .txt/.md/.rst/.csv/.log (UTF-8/UTF-16) and .pdf (pypdf), .docx (zip + XML, 50 MB unzipped cap), .html (HTMLParser, skips script/style/head), whitespace-normalized; `UnsupportedFileType`; `doc_id_from_filename()` slug. |
 | `shared/llm.py` | `LLMGenerator`: prompt numbers sources `[Source N] (doc: …)` and asks for a `[Source N]` citation on every claim; `extract_citations(answer, sources)` → `[{index, chunk_id, doc_id}]`; the mock answer cites its top 3 sources. `generate_answer()` and `stream_answer()` (blocking generator of `StreamEvent` token/reset/done; provider failure mid-stream → `reset` + mock). Provider from `LLM_PROVIDER` + key present, else mock. Claude: `CLAUDE_MODEL` (default `claude-opus-5-5`), `CLAUDE_EFFORT`, server-side refusal fallback (`fallbacks="default"`, beta `server-side-fallback-2026-07-01`). Gemini: `GEMINI_MODEL`. Any API error or refusal → mock. |
 | `shared/telemetry.py` | Prometheus metrics (§6), `setup_telemetry(exporter, service_name)` (`none`/`console`/`otlp`; OTLP/gRPC via `OTEL_EXPORTER_OTLP_*`), `instrument_fastapi`, `instrument_grpc_client`, `instrument_grpc_server`, `span()` context manager. |
 | `proto_gen/` | Generated gRPC code + `.proto` (generated with grpcio-tools 1.85 → needs grpcio ≥ 1.85, protobuf ≥ 7.35.1). |
@@ -84,7 +88,7 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `evaluation/ann_benchmark.py` | `python -m evaluation.ann_benchmark --size 200000`: flat vs HNSW (several `efSearch`) on real cached MiniLM embeddings + noise; build time, p50/p95, recall@10 vs exact; saves `evaluation/results/ann-<size>.json`. Needs the SciFact embedding cache. |
 | `tests/unit/test_hybrid_retrieval.py`, `test_citations_rerank.py`, `test_chunking.py`, `test_hnsw_index.py` | BM25, keyword search + snapshots, RRF, keyword merge; citations, cited mock, prompt, re-ranker (fake model); sentence/fixed chunking + ids; HNSW soft deletes, compaction, snapshot type switch. |
 | `tests/integration/test_multi_coordinator.py` | Two coordinators on one `FakeRedis`: lease exclusivity, expiry handover, release; registry + tombstone sync. Repair/straggler tests live in `test_repair.py`; CORS/413/429 in `test_api.py`. |
-| `.github/workflows/ci.yml` | `backend` (CPU torch, HF cache, pytest, chaos script, mini benchmark → job summary), `frontend` (typecheck, vitest, build), `docker` (`compose config`, both image builds). |
+| `.github/workflows/ci.yml` | `backend` (CPU torch, HF cache, pytest, chaos script, mini benchmark → job summary), `frontend` (typecheck, vitest, build), `docker` (both image builds, `compose --profile ha up --wait`, `scripts/compose_smoke.py`); backend job also builds the UI and runs Playwright. |
 | `docker/grafana/` | Provisioned Prometheus + Jaeger datasources, `dashboards/rag-overview.json` (10 panels: health, query p50/95/99, cache hits, per-shard latency/outcomes, repair). |
 | `tests/load/locustfile.py` | Locust: 4:1 query:ingest against the coordinator. |
 | `scripts/seed_documents.py` | POSTs 4 sample docs to a running coordinator. |
@@ -96,7 +100,7 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `frontend/` | Vite + React + TS UI (deps: react, react-dom; dev: vite, typescript, vitest, jsdom, @testing-library/react). `npm run dev` / `build` / `test` / `typecheck`. |
 | `frontend/src/lib/auth.ts` | API key in localStorage (`rag.apiKey`), `authHeaders()`, and the `rag:auth-required` window event fired on any 401. |
 | `frontend/src/lib/chatHistory.ts` | `Turn` type, `loadTurns()` / `saveTurns()` in localStorage (`rag.chat.v1`, last 30 turns, halves on quota errors). Turns that were mid-stream load as `stopped`. |
-| `frontend/src/lib/api.ts` | Typed API client (adds the bearer key, notifies on 401), `eventsUrl(key)` (key goes in `?api_key=` since EventSource can't send headers), `createSseParser()`, `streamQuery()` (POST + streamed body; EventSource can't POST). |
+| `frontend/src/lib/api.ts` | Typed API client (adds the bearer key, notifies on 401), `eventsUrl(token)` (a short-lived stream token from `api.streamToken()`, since EventSource can't send headers), `createSseParser()`, `streamQuery()` (POST + streamed body; EventSource can't POST). |
 | `frontend/src/hooks/useClusterEvents.ts` | `useClusterEvents(apiKey)`: one `EventSource` on `/cluster/events` (reopened when the key changes; on error it probes `/cluster/status` so a 401 reaches the sign-in screen) → `{status, events (dedup by id, newest first, max 200), connected, catalogVersion}`. `catalogVersion` bumps on events that can change the doc list. |
 | `frontend/src/App.tsx` | Shell: top bar (health from the event stream), hash-routed tabs `#/ask`, `#/documents`, `#/cluster`. The Ask view stays mounted (hidden) so the conversation survives tab switches. Shows `SignIn` instead of the app after a 401; Sign out clears the key. Below 960px the side panel is a slide-over opened by the **Shards** button (Escape/backdrop closes it). `ShardsContext` gives every shard a stable color slot. |
 | `frontend/src/components/` | `ChatView` (streaming turns, stop, citation chips + "cited" source cards, Hybrid/Vector search picker, saved history + Clear conversation), `SignIn` (checks the key with `/cluster/status` before storing it), `AnswerParts` (`AnswerText`, `SourceCard`, `TelemetryStrip`), `DocumentsView` (upload, paste, catalog table, detail drawer, two-step delete), `ClusterView` (stat tiles incl. coordinator/leader and repair scope, `RingChart`, `ShardCard` + chaos controls + two-step drain, `AddShardForm`, `EventFeed`), `ui.tsx` (badges, pills, panels), `Icon.tsx` (inline SVG). |
@@ -114,10 +118,13 @@ Shard nodes ×3 (shard_node/shard_service.py) → FAISSVectorStore (shared/faiss
 | `GET /api/v1/documents?limit=100&offset=0` | none | `{total, limit, offset, documents[{doc_id, doc_version, ingested_at, chunk_count, replication_factor, metadata, target_shards, replicas[{shard_id, doc_version, stale}], replication_status: ok\|under_replicated\|over_replicated}], errors[]}`, newest first |
 | `GET /api/v1/documents/{doc_id}` | none | catalog entry + `chunks[{chunk_id, chunk_index, text}]` + `served_by`; 404 if no healthy shard has it |
 | `POST /api/v1/query/stream` | same as `/query` | SSE: `retrieval {sources, telemetry, cached}` → `token {text}`… (`reset {}` = drop text so far) → `done {provider_used, model_name, citations, latency_ms, cached}`; `error {message}` on failure. Cache hit = one `token` with the whole answer. |
-| `GET /api/v1/cluster/status` | none | `{total_nodes, healthy_nodes, replication_factor, write_quorum, state_backend: redis\|memory, coordinator_id, repair_leader, tombstones, ring_distribution, nodes[{shard_id,address,healthy,draining,vector_count,ring_share_pct,fault{mode,latency_ms}}], last_repair, chaos_enabled}` |
+| `GET /api/v1/cluster/status` | none | `{total_nodes, healthy_nodes, replication_factor, write_quorum, state_backend: redis\|memory, state_degraded, coordinator_id, repair_leader, tombstones, ring_distribution, nodes[{shard_id,address,healthy,draining,vector_count,ring_share_pct,fault{mode,latency_ms}}], last_repair, chaos_enabled}` |
 | `POST /api/v1/cluster/nodes` | `{shard_id, address: "host:port"}` | `{shard_id, address, healthy}`; registers the shard (persisted), runs a heartbeat so it joins the ring if reachable; repair then moves its share. 409 if the id exists, 422 bad address |
 | `DELETE /api/v1/cluster/nodes/{shard_id}` | none | `{shard_id, removed, repair}`: drains (out of the ring → repair copies its docs to their new targets and trims them) then unregisters (persisted). 409 if docs are still on it after the repair (it stays out of the ring; retry); 404 unknown |
-| `GET /api/v1/cluster/events` | none | SSE: on connect one `cluster_status` + replay of `history` (with ids); then live `cluster_status` (each heartbeat, only while someone is subscribed), `node_down`/`node_up {shard_id, address}`, `repair_completed {summary}` (only when it changed something or errored), `document_ingested {doc_id, doc_version, chunks, target_shards, failed_shards}`, `document_deleted`, `fault_injected`, `node_added`/`node_removed {shard_id, address}`, `leader_changed {coordinator_id, leader}`. Every payload has `timestamp`. `: keepalive` after 15s idle. |
+| `POST /api/v1/documents/ingest/batch` | `{documents: [IngestRequest] (≤100)}` | per-doc results; ingests run 4 at a time |
+| `GET /healthz` | none (no auth) | `{status, coordinator_id, healthy_shards, total_shards}`; 503 when no shard is healthy |
+| `POST /api/v1/auth/stream-token`, `GET /api/v1/auth/whoami` | none | `{token, expires_in}` / `{role}` |
+| `GET /api/v1/cluster/events` | `?token=` when auth is on | SSE: on connect one `cluster_status` + replay of `history` (with ids); then live `cluster_status` (each heartbeat, only while someone is subscribed), `node_down`/`node_up {shard_id, address}`, `repair_completed {summary}` (only when it changed something or errored), `document_ingested {doc_id, doc_version, chunks, target_shards, failed_shards}`, `document_deleted`, `fault_injected`, `node_added`/`node_removed {shard_id, address}`, `leader_changed {coordinator_id, leader}`. Every payload has `timestamp`. `: keepalive` after 15s idle. |
 | `GET /api/v1/chaos` | none | `{enabled, shards{id: {mode, latency_ms}}}` |
 | `POST /api/v1/chaos/shards/{shard_id}` | `{mode: down\|slow\|wipe\|none, latency_ms}` | 403 unless `CHAOS_ENABLED`; runs a heartbeat right away; `wipe` also requests repair |
 | `POST /api/v1/cluster/repair` | none | repair summary `{copied, trimmed, tombstoned, errors[], scope: full\|incremental\|none, buckets_checked, documents_seen, shards[], duration_ms, finished_at}` (runs on any coordinator, leader or not) |
@@ -144,7 +151,7 @@ Each source also has `replica_shards[]`: the other shards that returned the same
 - `SetFault({mode, latency_ms})` → `{mode, latency_ms, vector_count}`. `PERMISSION_DENIED` unless the shard runs with `CHAOS_ENABLED`. `wipe` clears the index once (mode unchanged).
 
 `VectorChunk` = `{chunk_id, doc_id, text, chunk_index, metadata_json, embedding[], doc_version, replication_factor}`.
-`doc_version` is `time.time_ns()` at the coordinator when ingested.
+`doc_version` comes from `next_version()`: a Redis WATCH/MULTI counter, max(time_ns, last+1) (memory fallback without Redis).
 
 Regenerate stubs (from repo root):
 ```bash
@@ -155,8 +162,8 @@ python -m grpc_tools.protoc -I proto_gen --python_out=proto_gen --grpc_python_ou
 ## 5. Data flows
 
 ### Ingest (`CoordinatorState.ingest`)
-1. `rf = replication_factor or REPLICATION_FACTOR`; `W = min(write_quorum or WRITE_QUORUM, rf)`; `version = time_ns()`; `targets = ring.get_nodes(doc_id, rf)` (ring = healthy nodes only). Fewer than W targets → 503, nothing written.
-2. Chunk (sentence-aware, ids `doc_id#i`) → `embed_batch` in a thread → `VectorChunk`s carrying version + rf. `version` = `max(time_ns, last + 1)` (strictly increasing per coordinator).
+1. `rf = replication_factor or REPLICATION_FACTOR`; `W = min(write_quorum or WRITE_QUORUM, rf)`; `version = next_version()`; `targets = ring.get_nodes(doc_id, rf)` (ring = healthy nodes only). Fewer than W targets → 503, nothing written.
+2. Chunk (sentence-aware, ids `doc_id#i`) → `embed_batch` in a thread → `VectorChunk`s carrying version + rf. `version` comes from the shared Redis counter (≥ `time_ns`, strictly increasing across coordinators).
 3. `IngestVector` to every target concurrently (timeout `max(5s, SHARD_TIMEOUT_SECONDS)`); check `resp.success`.
 4. If ≥1 succeeded: `DeleteDocument(below_version=version)` on every other healthy shard (removes copies left by earlier ring layouts), clear tombstone (also in the state store), invalidate cache.
 5. If any failed: set `repair_requested` (repair fills the missing replica). Endpoint returns `partial` if ≥W acked, else 502 (the acked copies are not rolled back).
@@ -164,7 +171,7 @@ python -m grpc_tools.protoc -I proto_gen --python_out=proto_gen --grpc_python_ou
 Sharding key is `doc_id` → all chunks of a document live together on the same N shards.
 
 ### Delete (`CoordinatorState.delete`)
-Records `tombstones[doc_id] = time_ns()` (in memory and in the state store, so it survives a coordinator restart), sends `DeleteDocument` to every healthy shard, invalidates cache.
+Records `tombstones[doc_id] = next_version()` (in memory and in the state store, so it survives a coordinator restart), sends `DeleteDocument` to every healthy shard, invalidates cache.
 
 ### Query (`POST /query`)
 1. Cache lookup (thread; key includes mode and re-rank). Hit → `cached=True`.
@@ -198,14 +205,14 @@ The full answer is cached after `done` unless degraded.
 heartbeat loop (status snapshot, only when there are subscribers). SSE subscribers each get a bounded queue.
 
 ### Fault injection (dev-only)
-`POST /chaos/shards/{id}` → shard `SetFault`. `down`: every RPC except SetFault aborts `UNAVAILABLE`, so heartbeats mark it
-unhealthy → ring removal → repair. The process and its TCP connection stay up, so this simulates an unresponsive shard,
-not a dead socket. `slow`: per-RPC sleep (searches past `SHARD_TIMEOUT_SECONDS` show up as timeouts). `wipe`: empties
+`POST /chaos/shards/{id}` → `SetFault` on the shard's control port (main port + `CHAOS_CONTROL_PORT_OFFSET`, 1000; only
+when the shard runs with chaos on), falling back to the main port. `down`: the shard closes its main gRPC listener (connection
+refused) → heartbeats fail → ring removal → repair; `none` reopens it. `slow`: per-RPC sleep (searches past `SHARD_TIMEOUT_SECONDS` show up as timeouts). `wipe`: empties
 the index, simulating a crash-restart. `none`: back to normal.
 
 ### Repair (`CoordinatorState.repair`, anti-entropy)
 Runs when `repair_requested` is set, every `REPAIR_INTERVAL_SECONDS` (30s; 0 = only on request) **on the leader only**, or via `POST /cluster/repair` (any coordinator). One pass at a time per coordinator (`_repair_lock`); concurrent passes on two coordinators are safe because copies are version-checked and trims use `below_version`.
-0. Drop tombstones older than `TOMBSTONE_TTL_SECONDS` (7 days) from memory and the state store.
+0. Drop tombstones older than `TOMBSTONE_TTL_SECONDS` (7 days), but never ones newer than the earliest `down_since` of a shard that is still down.
 0b. Scope (`_repair_scope`): `DigestDocuments(REPAIR_DIGEST_BUCKETS)` on every healthy shard. **full** if there's no baseline,
    the membership signature (shard set + ring + tombstones) changed, a digest call failed, or it's the `REPAIR_FULL_EVERY`-th
    pass; else **incremental** over buckets whose digest changed on any shard, or **none** (nothing listed).
@@ -220,16 +227,26 @@ Runs when `repair_requested` is set, every `REPAIR_INTERVAL_SECONDS` (30s; 0 = o
 Result: after a crash, survivors get extra copies to restore N; when the shard returns it reloads its snapshot (or starts empty without one), stale or missing docs are copied back, and the temporary copies are trimmed.
 
 ### Multiple coordinators
-Each coordinator has a `coordinator_id` (`COORDINATOR_ID` or host-pid-random). Every heartbeat: `refresh_leadership()` takes or
+Shared through Redis (`StateStore`): tombstones, node registry, `rag:down_since`, the version counter `rag:version`
+(`next_version(floor)` via WATCH/MULTI: one order across coordinators, ≥ `time_ns`), cluster events (`rag:events` capped list +
+`rag:events:seq`; each coordinator `sync_events()` pulls others' events into its bus, except local-only
+`cluster_status`/`node_down`/`node_up`), the repair-pending marker `rag:repair_pending`, rate-limit windows, the query cache.
+On any Redis error the store switches to its memory copy (`degraded`, shown as `state_degraded`); the heartbeat calls
+`maybe_reconnect()`, which writes the memory copy back, and then re-syncs. Each coordinator has a `coordinator_id` (`COORDINATOR_ID` or host-pid-random). Every heartbeat: `refresh_leadership()` takes or
 renews the Redis lease (`LEADER_LEASE_SECONDS`); a coordinator that becomes leader resets its repair baseline and requests a
 full pass. `sync_state()` (every `STATE_SYNC_SECONDS`, Redis only) replaces in-memory tombstones with the store's and applies
 registry changes (registers new shards unhealthy, drops removed ones). The lease is released on shutdown. Query cache and its
-generation counter are already shared through Redis. Event history stays per coordinator.
+generation counter are shared through Redis. `docker compose --profile ha` runs two coordinators behind nginx (`:8080`).
 
-### Snapshots (shard)
-`SNAPSHOT_DIR` set → path `{SNAPSHOT_DIR}/{shard_id}.npz`. Startup: load it if present. Every `SNAPSHOT_INTERVAL_SECONDS` (10s): save if `dirty`.
-SIGINT/SIGTERM: `server.stop(grace=2)` then a final save. A crash loses at most the last interval's writes on that shard; repair copies them back
-from replicas (versions make this safe). A chaos `wipe` is persisted at the next snapshot, like real disk loss.
+### Snapshots + write-ahead log (shard)
+`SNAPSHOT_DIR` set → snapshot `{SNAPSHOT_DIR}/{shard_id}.npz` and (with `WAL_ENABLED`) WAL `{SNAPSHOT_DIR}/{shard_id}.wal`.
+Every write (`upsert`/`delete`/`clear`, incl. chaos `wipe`) goes through `_write` under `_write_lock`: stale or no-op writes are
+skipped, otherwise the record is appended (fsync when `WAL_FSYNC`) and then applied, so an acked write is on disk.
+Startup: load the snapshot (its meta carries `wal_seq`, `saved_at`), then `_replay_wal()` applies records with seq > `wal_seq`;
+state older than `SNAPSHOT_MAX_AGE_SECONDS` (default = tombstone TTL) is discarded (snapshot renamed `.stale-*`, WAL reset) so
+a long-offline shard can't resurrect deleted docs. Snapshot loop checks every 1 s: saves when dirty and
+`SNAPSHOT_INTERVAL_SECONDS` (30) passed or the WAL exceeds `WAL_MAX_MB` (64). `save_snapshot`: `capture()` + `wal.rotate()`
+under the lock, write the file outside it, then `purge_rotated`. SIGINT/SIGTERM: stop (2 s grace) then a final save.
 
 ## 6. Config & observability
 
@@ -240,15 +257,22 @@ Env vars (`shared/config.py`):
 `DEFAULT_TOP_K` (5), `SCORE_THRESHOLD` (0.0), `LLM_PROVIDER` (mock|gemini|claude), `GEMINI_API_KEY`, `GEMINI_MODEL` (gemini-2.5-flash),
 `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` (claude-opus-5-5), `CLAUDE_EFFORT` (medium), `REDIS_HOST`, `REDIS_PORT`, `CACHE_TTL_SECONDS` (300),
 `TRACING_EXPORTER` (none|console), `MAX_UPLOAD_MB` (10), `CHAOS_ENABLED` (false; coordinator and shards), `API_KEY` (empty = no auth),
-`WRITE_QUORUM` (1), `TOMBSTONE_TTL_SECONDS` (604800), `SNAPSHOT_DIR` (empty = no snapshots; shards), `SNAPSHOT_INTERVAL_SECONDS` (10; shards),
+`WRITE_QUORUM` (1), `TOMBSTONE_TTL_SECONDS` (604800), `SNAPSHOT_DIR` (empty = no snapshots; shards), `SNAPSHOT_INTERVAL_SECONDS` (30; shards),
 `RETRIEVAL_MODE` (hybrid|vector), `RRF_K` (60), `HYBRID_CANDIDATES` (20), `RERANK_MODEL` (empty = off), `RERANK_CANDIDATES` (20),
 `CHUNK_STRATEGY` (sentence|fixed), `INDEX_TYPE` (flat|hnsw; shards), `HNSW_M` (32), `HNSW_EF_CONSTRUCTION` (80), `HNSW_EF_SEARCH` (64),
 `STRAGGLER_GRACE_MS` (50; negative = always wait), `REPAIR_DIGEST_BUCKETS` (256), `REPAIR_FULL_EVERY` (10),
 `COORDINATOR_ID` (auto), `LEADER_LEASE_SECONDS` (10), `STATE_SYNC_SECONDS` (5), `CORS_ORIGINS` (empty = same-origin only; `*` = any),
-`MAX_REQUEST_MB` (2), `RATE_LIMIT_PER_MINUTE` (0 = off), `TRACING_EXPORTER` (none|console|otlp) + standard `OTEL_EXPORTER_OTLP_*`. All are consumed.
+`MAX_REQUEST_MB` (2), `RATE_LIMIT_PER_MINUTE` (0 = off), `FAISS_THREADS` (1), `EMBED_CACHE_SIZE` (50000), `WAL_ENABLED` (true),
+`WAL_FSYNC` (true), `WAL_MAX_MB` (64), `SNAPSHOT_MAX_AGE_SECONDS` (= tombstone TTL), `CATALOG_CACHE_SECONDS` (10),
+`API_KEYS` (`key:role,...`; roles reader|writer|admin), `STREAM_TOKEN_SECONDS` (3600), `CHAOS_CONTROL_PORT_OFFSET` (1000), `COORDINATOR_PORT` (8000), `BASELINE_PORT` (8001), `TRACING_EXPORTER` (none|console|otlp) + standard `OTEL_EXPORTER_OTLP_*`. All are consumed.
 
-Auth: when `API_KEY` is set, the `require_api_key` middleware in `coordinator_service.py` returns 401 for any `/api/` request (except `OPTIONS`) without `Authorization: Bearer <key>` or `X-API-Key: <key>`; `GET /api/v1/cluster/events` also accepts `?api_key=`. Compared with `hmac.compare_digest`. `limit_requests` middleware: 413 by `Content-Length`, token-bucket 429 on `/query` and
-`/query/stream` per client (API key, else IP; hashed). CORS (only when `CORS_ORIGINS` is set) wraps both so 401/413/429 carry CORS headers. `/metrics` and the UI at `/` stay open.
+Auth (`require_api_key` middleware): keys come from `API_KEYS` (`key:role`) plus `API_KEY` (admin); none = open. Presented as
+`Authorization: Bearer <key>` or `X-API-Key` (no query-string keys). Required role: admin for POST/DELETE on `/chaos` and
+`/cluster/` routes, writer for document writes, reader otherwise; 401 unknown key, 403 role too low. `GET /cluster/events`
+takes `?token=` from `POST /api/v1/auth/stream-token` (`exp.role.hmac`, `STREAM_TOKEN_SECONDS`); `GET /api/v1/auth/whoami`.
+`limit_requests`: 413 by `Content-Length` (bulk paths get `MAX_UPLOAD_MB`), 429 on `/query*` via `RateLimiter.allow_shared`
+(Redis INCR per minute window, memory fallback) keyed by hashed key or IP. CORS (when `CORS_ORIGINS`) wraps both.
+`/metrics`, `/healthz` (200/503 by healthy shards, for LBs) and the UI at `/` stay open.
 
 Prometheus metrics: `rag_query_latency_seconds` (hist), `rag_cache_hits_total{status}`,
 `rag_shard_request_duration_seconds{shard_id,status=success|timeout|error}` (hist, observed per shard search),
@@ -263,24 +287,26 @@ continues into each shard, manual spans `embed_batch`, `embed_query`, `rerank`, 
 ```bash
 pip install -r requirements.txt
 python shard_node/shard_service.py --shard-id shard_0 --port 50051 --snapshot-dir data/shards   # ×3 (50052, 50053); omit --snapshot-dir for in-memory only
-python coordinator/coordinator_service.py                             # :8000
+python coordinator/coordinator_service.py                             # :8000 (--port)
 python scripts/seed_documents.py
 (cd frontend && npm install && npm run dev)                          # UI on :5173 (or `npm run build`, then the coordinator serves it on :8000)
 python -m pytest -v                                                   # unit + integration (pytest.ini)
 python tests/chaos/chaos_test.py
 python -m evaluation.run_eval --dataset mini            # retrieval benchmark (scifact: ~10 min on CPU, downloads ~3 MB)
 locust -f tests/load/locustfile.py --host=http://localhost:8000
-docker compose up --build                                            # + Jaeger http://localhost:16686, Grafana http://localhost:3000, Prometheus :9090
+docker compose --profile ha up --build                               # + 2nd coordinator and nginx LB on :8080; Jaeger http://localhost:16686, Grafana http://localhost:3000, Prometheus :9090
 python -m evaluation.ann_benchmark --size 200000                     # flat vs HNSW (after a SciFact run filled the embedding cache)
+(cd frontend && npm run build && PYTHON=../.venv/bin/python npx playwright test)   # browser e2e
+python scripts/compose_smoke.py                                      # against a running compose stack
 ```
 First run downloads the MiniLM model (~90MB); the coordinator Docker image bakes it in.
 
 ## 8. Design properties (as implemented)
 
 - **Write path**: consistent-hash routed, replication N (default 2), success if ≥W targets ack (`WRITE_QUORUM`, default 1; `partial` if some failed); repair converges the rest.
-- **Versioning**: last-writer-wins by coordinator timestamp (`time_ns`). Shards reject older versions. Single coordinator, so clocks don't conflict.
+- **Versioning**: last-writer-wins by a version from the shared Redis counter (one order across coordinators, no clock skew). Shards reject older versions.
 - **Read path**: broadcast to every healthy shard (vector + BM25 per shard in hybrid mode), drop stale versions, dedup by `chunk_id`, fuse by rank, optional cross-encoder re-rank. Stragglers are skipped once replicas cover the ring.
 - **Placement**: converges to the ring through repair (copy then trim). Ring-routed reads would be correct after a repair pass.
-- **Durability**: shard snapshots on disk (interval + shutdown), plus N replicas. A full-cluster restart reloads from snapshots. Writes newer than a shard's last snapshot exist only on its replicas until repair copies them back.
-- **Coordinator**: one or more instances sharing Redis (tombstones, registry, cache, leader lease); only the lease holder runs background repair. Each rebuilds ring and node health from its own heartbeats. Running several needs a load balancer in front (not in compose).
+- **Durability**: each acked shard write is fsynced to its WAL first; snapshot + WAL replay restores it after a crash (chaos phase 8: SIGKILL right after an ack). Plus N replicas and repair.
+- **Coordinator**: one or more instances sharing Redis (tombstones, registry, cache, leader lease); only the lease holder runs background repair. Each rebuilds ring and node health from its own heartbeats. `--profile ha` in compose puts nginx in front of two.
 - **Repair cost**: O(shards × buckets) per quiet pass (digests), O(changed buckets' docs) when something changed, full listing on membership changes and every `REPAIR_FULL_EVERY` passes.
