@@ -33,7 +33,7 @@ export function ErrorBanner({ message, onDismiss }: { message: string; onDismiss
     <div className="banner tone-bad" role="alert">
       <span>{message}</span>
       {onDismiss && (
-        <button type="button" className="link-button" onClick={onDismiss}>
+        <button type="button" className="button small quiet" onClick={onDismiss}>
           Dismiss
         </button>
       )}
@@ -50,11 +50,26 @@ export function EmptyState({ title, children }: { title: string; children?: Reac
   );
 }
 
-export function Section({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+export function Section({
+  title,
+  description,
+  actions,
+  children,
+  className,
+}: {
+  title: string;
+  description?: ReactNode;
+  actions?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
   return (
-    <section className="panel">
+    <section className={`panel${className ? ` ${className}` : ""}`}>
       <header className="panel-header">
-        <h2>{title}</h2>
+        <div>
+          <h2>{title}</h2>
+          {description && <p className="panel-description">{description}</p>}
+        </div>
         {actions && <div className="panel-actions">{actions}</div>}
       </header>
       {children}

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { ChatView } from "./ChatView";
 import { HISTORY_KEY } from "../lib/chatHistory";
 import { mockFetch, source, sseResponse, telemetry } from "../test/helpers";
+import { renderInApp } from "../test/render";
 
 function streamOk() {
   return sseResponse([
@@ -16,7 +17,7 @@ function streamOk() {
 
 async function ask(question: string) {
   fireEvent.change(screen.getByLabelText("Question"), { target: { value: question } });
-  fireEvent.click(screen.getByRole("button", { name: /ask/i }));
+  fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
 }
 
 beforeEach(() => {
@@ -31,7 +32,7 @@ afterEach(() => {
 describe("ChatView", () => {
   it("streams an answer with sources, replicas and telemetry", async () => {
     const fetch = mockFetch({ "/query/stream": () => streamOk() });
-    render(<ChatView hasDocuments onGoToDocuments={() => {}} />);
+    renderInApp(<ChatView hasDocuments />);
     await ask("How does Raft work?");
 
     await screen.findByText("Raft elects a leader and replicates a log.");
@@ -43,20 +44,20 @@ describe("ChatView", () => {
 
   it("shows the server error message", async () => {
     mockFetch({ "/query/stream": () => sseResponse([["error", { message: "All shards failed" }]]) });
-    render(<ChatView hasDocuments onGoToDocuments={() => {}} />);
+    renderInApp(<ChatView hasDocuments />);
     await ask("anything");
     expect(await screen.findByText("All shards failed")).toBeTruthy();
   });
 
   it("saves the conversation and restores it after a remount, until cleared", async () => {
     mockFetch({ "/query/stream": () => streamOk() });
-    const { unmount } = render(<ChatView hasDocuments onGoToDocuments={() => {}} />);
+    const { unmount } = renderInApp(<ChatView hasDocuments />);
     await ask("How does Raft work?");
     await waitFor(() => expect(screen.getByText(/total 40 ms/)).toBeTruthy());
     await waitFor(() => expect(JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]")[0]?.phase).toBe("done"));
     unmount();
 
-    render(<ChatView hasDocuments onGoToDocuments={() => {}} />);
+    renderInApp(<ChatView hasDocuments />);
     expect(screen.getByText("How does Raft work?")).toBeTruthy();
     expect(screen.getByText(/1 question/)).toBeTruthy();
 
@@ -70,16 +71,24 @@ describe("ChatView", () => {
       HISTORY_KEY,
       JSON.stringify([{ id: 7, query: "Half done?", answer: "Partial", sources: [], telemetry: null, cached: false, phase: "generating", resets: 0 }]),
     );
-    render(<ChatView hasDocuments onGoToDocuments={() => {}} />);
+    renderInApp(<ChatView hasDocuments />);
     expect(screen.getByText("Half done?")).toBeTruthy();
     expect(screen.getByText("Stopped.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /ask/i })).toBeTruthy(); // not busy
+    expect(screen.getByRole("button", { name: /^ask$/i })).toBeTruthy(); // not busy
   });
 
   it("points to Documents when the cluster is empty", () => {
-    const go = vi.fn();
-    render(<ChatView hasDocuments={false} onGoToDocuments={go} />);
-    fireEvent.click(screen.getByRole("button", { name: "Add some in Documents" }));
-    expect(go).toHaveBeenCalled();
+    renderInApp(<ChatView hasDocuments={false} />);
+    expect(screen.getByRole("link", { name: "Add documents" }).getAttribute("href")).toBe("/app/documents");
+  });
+
+  it("remembers the search mode as the default for next time", async () => {
+    const fetch = mockFetch({ "/query/stream": () => streamOk() });
+    renderInApp(<ChatView hasDocuments />);
+    fireEvent.click(screen.getByRole("radio", { name: "Vector" }));
+    await ask("Vector only?");
+    await waitFor(() => expect(fetch).toHaveBeenCalled());
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).mode).toBe("vector");
+    expect(JSON.parse(localStorage.getItem("rag.prefs.v1") ?? "{}").mode).toBe("vector");
   });
 });

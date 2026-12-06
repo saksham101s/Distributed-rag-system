@@ -1,3 +1,4 @@
+import { AnimatePresence, motion } from "motion/react";
 import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, DocumentDetail, DocumentEntry, IngestResult, ReplicationStatus, api } from "../lib/api";
 import { breakable, formatBytes, timeAgo } from "../lib/format";
@@ -23,7 +24,7 @@ interface UploadItem {
 
 function ingestSummary(r: IngestResult): string {
   const failed = Object.keys(r.failed_shards);
-  const base = `${r.chunks_created} chunk${r.chunks_created === 1 ? "" : "s"} → ${r.target_shards.join(", ")}`;
+  const base = `${r.chunks_created} chunk${r.chunks_created === 1 ? "" : "s"} on ${r.target_shards.join(", ")}`;
   return failed.length ? `${base} (failed on ${failed.join(", ")}, repair will retry)` : base;
 }
 
@@ -200,8 +201,18 @@ function DocumentDrawer({ docId, onClose }: { docId: string; onClose: () => void
   }, [docId, onClose]);
 
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
-      <aside className="drawer" role="dialog" aria-modal="true" aria-label={`Document ${docId}`} onClick={(e) => e.stopPropagation()}>
+    <motion.div className="drawer-backdrop" onClick={onClose} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.18 }}>
+      <motion.aside
+        className="drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Document ${docId}`}
+        onClick={(e) => e.stopPropagation()}
+        initial={{ x: 32, opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: 32, opacity: 0 }}
+        transition={{ duration: 0.22, ease: [0.2, 0.8, 0.2, 1] }}
+      >
         <header className="drawer-header">
           <h2 title={docId}>{docId}</h2>
           <button ref={closeRef} type="button" className="icon-button" onClick={onClose} aria-label="Close">
@@ -209,7 +220,7 @@ function DocumentDrawer({ docId, onClose }: { docId: string; onClose: () => void
           </button>
         </header>
         {error && <ErrorBanner message={error} />}
-        {!doc && !error && <p className="muted pulse">Loading…</p>}
+        {!doc && !error && <p className="progress-line"><span className="spinner" aria-hidden /> Loading</p>}
         {doc && (
           <div className="drawer-body">
             <dl className="facts">
@@ -251,8 +262,8 @@ function DocumentDrawer({ docId, onClose }: { docId: string; onClose: () => void
             <p className="muted small">Served by {doc.served_by}.</p>
           </div>
         )}
-      </aside>
-    </div>
+      </motion.aside>
+    </motion.div>
   );
 }
 
@@ -329,7 +340,7 @@ export function DocumentsView({ catalogVersion, onCountChange }: { catalogVersio
   const closeDrawer = useCallback(() => setOpen(null), []);
 
   return (
-    <div className="page">
+    <div className="stack">
       <UploadPanel onIngested={load} />
 
       <Section
@@ -341,12 +352,12 @@ export function DocumentsView({ catalogVersion, onCountChange }: { catalogVersio
             <label className="visually-hidden" htmlFor="doc-filter">
               Filter documents
             </label>
-            <input id="doc-filter" className="search" type="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+            <input id="doc-filter" className="search" type="search" placeholder="Filter by id or filename" value={filter} onChange={(e) => setFilter(e.target.value)} />
           </>
         }
       >
         {error && <ErrorBanner message={error} />}
-        {docs === null && !error && <p className="muted pulse">Loading documents…</p>}
+        {docs === null && !error && <p className="progress-line"><span className="spinner" aria-hidden /> Loading documents</p>}
         {docs?.length === 0 && (
           <EmptyState title="No documents yet">
             <p>Upload a file above, or seed the samples with <code>python scripts/seed_documents.py</code>.</p>
@@ -418,7 +429,7 @@ export function DocumentsView({ catalogVersion, onCountChange }: { catalogVersio
         {docs && docs.length > 0 && shown.length === 0 && <p className="muted">No documents match “{filter}”.</p>}
       </Section>
 
-      {open && <DocumentDrawer docId={open} onClose={closeDrawer} />}
+      <AnimatePresence>{open && <DocumentDrawer key={open} docId={open} onClose={closeDrawer} />}</AnimatePresence>
     </div>
   );
 }

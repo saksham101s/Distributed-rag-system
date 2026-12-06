@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ClusterStatus, api, eventsUrl } from "../lib/api";
+import { ClusterStatus, Stats, api, eventsUrl } from "../lib/api";
 
 export type FeedEventType =
   | "node_down"
@@ -44,6 +44,8 @@ const CATALOG_EVENTS = new Set<FeedEventType>([
 
 export interface ClusterFeed {
   status: ClusterStatus | null;
+  /** Rolling query statistics, pushed every heartbeat. */
+  stats: Stats | null;
   events: FeedEvent[];
   connected: boolean;
   /** Bumps whenever an event may have changed the document catalog. */
@@ -53,6 +55,7 @@ export interface ClusterFeed {
 /** Subscribes to GET /api/v1/cluster/events. EventSource reconnects on its own; ids de-duplicate the replayed history. */
 export function useClusterEvents(apiKey: string, maxEvents = 200): ClusterFeed {
   const [status, setStatus] = useState<ClusterStatus | null>(null);
+  const [stats, setStats] = useState<Stats | null>(null);
   const [events, setEvents] = useState<FeedEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const [catalogVersion, setCatalogVersion] = useState(0);
@@ -103,6 +106,8 @@ export function useClusterEvents(apiKey: string, maxEvents = 200): ClusterFeed {
         setConnected(true);
       });
 
+      source.addEventListener("stats", (e) => setStats(JSON.parse((e as MessageEvent).data)));
+
       for (const type of FEED_TYPES) {
         source.addEventListener(type, (e) => {
           const msg = e as MessageEvent;
@@ -126,5 +131,5 @@ export function useClusterEvents(apiKey: string, maxEvents = 200): ClusterFeed {
     };
   }, [apiKey, maxEvents]);
 
-  return { status, events, connected, catalogVersion };
+  return { status, stats, events, connected, catalogVersion };
 }

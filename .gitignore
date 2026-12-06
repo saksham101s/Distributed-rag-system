@@ -9,3 +9,4 @@ venv/
 /data/
 frontend/test-results/
 frontend/playwright-report/
+docs/images/.frames/

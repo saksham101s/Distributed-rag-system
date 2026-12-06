@@ -9,11 +9,18 @@
     "preview": "vite preview",
     "typecheck": "tsc -b && tsc -p tsconfig.e2e.json",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "media": "playwright test -c playwright.media.config.ts"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "lucide-react": "^1.88.0",
+    "motion": "^15.0.1",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "react-router": "^7.18.7",
+    "uplot": "^1.6.32"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",

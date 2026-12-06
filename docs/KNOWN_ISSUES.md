@@ -32,6 +32,9 @@ deliberate limits of a demo-scale system, each with the reason it's not done:
     Grafana dashboard never had coordinator data. Now a plain route serving both paths (+ test). Confirm on the next push.
 34b. **No end-user accounts**: API keys with roles, not users/OAuth. The UI keeps its key in localStorage.
 
+61. Query stats (`/api/v1/stats`, the Overview charts) are in memory and per coordinator: they reset on restart, and with several coordinators each shows only the traffic it served. Prometheus has the cluster-wide numbers. (2026-12-06)
+62. The guided demo's failure steps need `CHAOS_ENABLED=true`; without it the demo stops after "Ask a question" and says why. Two people running the demo on one cluster at once will interfere (same `demo-*` ids). (2026-12-06)
+
 ## Resolved (2026-12-04, known-gaps pass)
 28. HA: `docker compose --profile ha` runs two coordinators behind nginx; tombstones, registry, versions, rate limits, events and
     the query cache are shared through Redis; a lease picks the repair leader (residual: 58).

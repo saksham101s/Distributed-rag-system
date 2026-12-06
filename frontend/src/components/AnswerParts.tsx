@@ -130,7 +130,7 @@ export function TelemetryStrip({
             {telemetry.shards_successful}/{telemetry.shards_queried} shards
           </span>
           <span>
-            {telemetry.candidates_retrieved} hits → {telemetry.unique_results} unique
+            {telemetry.candidates_retrieved} hits, {telemetry.unique_results} unique
           </span>
           {telemetry.stragglers_skipped && telemetry.stragglers_skipped.length > 0 && (
             <Pill
