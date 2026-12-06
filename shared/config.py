@@ -93,6 +93,8 @@ class SystemConfig(BaseModel):
     # Infrastructure Endpoints
     REDIS_HOST: str = os.getenv("REDIS_HOST", "localhost")
     REDIS_PORT: int = int(os.getenv("REDIS_PORT", "6379"))
+    # false = single coordinator on in-memory state on purpose: no connection attempts, not reported as degraded
+    REDIS_ENABLED: bool = os.getenv("REDIS_ENABLED", "true").lower() not in ("0", "false", "no")
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "300"))
 
     # Tracing exporter: "none" (spans created but dropped) or "console"

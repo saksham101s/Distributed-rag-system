@@ -113,7 +113,7 @@ class CoordinatorState:
         # shard_id -> last injected fault {"mode", "latency_ms"} (dev-only chaos endpoints)
         self.faults: Dict[str, Dict[str, Any]] = {}
         # Durable tombstones + node registry (Redis, or memory). `tombstones` above is the in-process copy.
-        self.state = state_store or StateStore()
+        self.state = state_store or StateStore(connect=config.REDIS_ENABLED)
 
     async def _persist(self, fn, *args):
         """Runs a blocking StateStore write in a thread (the store itself falls back to memory if Redis fails)."""

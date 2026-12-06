@@ -20,7 +20,9 @@ EVENT_HISTORY = 50
 
 
 def connect_redis(component: str, quiet: bool = False) -> Optional[Any]:
-    """Returns a connected redis client, or None (logged) if Redis is unreachable."""
+    """Returns a connected redis client, or None (logged) if Redis is unreachable or disabled (`REDIS_ENABLED`)."""
+    if not config.REDIS_ENABLED:
+        return None
     try:
         import redis
         from redis.backoff import NoBackoff
