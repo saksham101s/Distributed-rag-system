@@ -341,3 +341,29 @@ async def test_metrics_served_at_the_path_prometheus_scrapes(api, monkeypatch):
         r = await client.get(path)
         assert r.status_code == 200, path
         assert "rag_query_latency_seconds" in r.text and r.headers["content-type"].startswith("text/plain")
+
+
+async def test_stats_count_queries_and_ingests(api):
+    client, _, _ = api
+    await _ingest(client, "doc_stats", "Scatter-gather sends one query to every shard and merges the results.")
+    r = await client.post("/api/v1/query/stream", json={"query": "How are results merged?", "top_k": 3})
+    assert r.status_code == 200
+    stats = (await client.get("/api/v1/stats")).json()
+    totals = stats["totals"]
+    assert totals["queries"] == 1 and totals["ingests"] == 1 and totals["p50_ms"] > 0
+    assert stats["series"][-1]["queries"] == 1 and stats["bucket_seconds"] == 10
+    assert set(totals["shard_avg_ms"]) <= {"shard_a", "shard_b", "shard_c"}
+
+
+async def test_spa_fallback_serves_index_for_client_routes(tmp_path):
+    (tmp_path / "index.html").write_text("<!doctype html><title>ui</title>")
+    (tmp_path / "app.js").write_text("console.log(1)")
+    from fastapi import FastAPI
+    ui = FastAPI()
+    ui.mount("/", svc.SPAStaticFiles(directory=str(tmp_path), html=True), name="ui")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ui), base_url="http://test") as client:
+        assert (await client.get("/app/ask")).text.startswith("<!doctype html>")
+        assert (await client.get("/")).status_code == 200
+        assert (await client.get("/app.js")).text == "console.log(1)"
+        assert (await client.get("/missing.js")).status_code == 404
+        assert (await client.get("/api/v1/nope")).status_code == 404

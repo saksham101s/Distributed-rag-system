@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from pydantic import BaseModel, Field
@@ -40,6 +41,7 @@ from shared.telemetry import (
 from coordinator.scatter_gather import ScatterGatherEngine
 from coordinator.cache import QueryCache
 from coordinator.events import EventBus, sse
+from coordinator.stats import QueryStats
 from coordinator.state_store import StateStore, merge_node_registry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -105,6 +107,8 @@ class CoordinatorState:
         self._repair_baseline: Optional[Dict[str, Any]] = None
         self._passes_since_full = 0
         self.events = EventBus()
+        # Rolling query/ingest statistics for the dashboard (this process only)
+        self.stats = QueryStats()
         self.events.listeners.append(self._invalidate_catalog)
         # shard_id -> last injected fault {"mode", "latency_ms"} (dev-only chaos endpoints)
         self.faults: Dict[str, Dict[str, Any]] = {}
@@ -385,6 +389,7 @@ class CoordinatorState:
                 await self._persist(self.state.clear_tombstones, doc_id)
             await asyncio.to_thread(self.cache.invalidate_all)
             RAG_DOCUMENTS_INGESTED.inc()
+            self.stats.record_ingest()
             self.events.publish("document_ingested", {
                 "doc_id": doc_id, "doc_version": version, "chunks": len(chunks),
                 "target_shards": target_shards, "failed_shards": failed,
@@ -642,6 +647,7 @@ class CoordinatorState:
             "total_nodes": len(self.nodes),
             "healthy_nodes": sum(1 for n in self.nodes.values() if n["healthy"]),
             "replication_factor": config.DEFAULT_REPLICATION_FACTOR,
+            "virtual_nodes": config.VIRTUAL_NODES_PER_SHARD,
             "write_quorum": max(1, min(config.WRITE_QUORUM, config.DEFAULT_REPLICATION_FACTOR)),
             "state_backend": self.state.backend,
             "state_degraded": self.state.degraded,
@@ -829,6 +835,7 @@ async def _heartbeat_loop():
             await coordinator.check_node_health()
             if coordinator.events.subscriber_count:
                 coordinator.events.publish("cluster_status", coordinator.status_snapshot())
+                coordinator.events.publish("stats", coordinator.stats.snapshot())
         except Exception as e:
             logger.error(f"Heartbeat loop error: {e}")
         await asyncio.sleep(config.HEARTBEAT_INTERVAL_SECONDS)
@@ -1318,6 +1325,7 @@ async def query_distributed_rag(req: DistributedQueryRequest):
     if cached_res:
         RAG_CACHE_HITS.labels(status="hit").inc()
         cached_res["cached"] = True
+        coordinator.stats.record_query((time.perf_counter() - start_time) * 1000.0, cached=True)
         return DistributedQueryResponse(**cached_res)
     RAG_CACHE_HITS.labels(status="miss").inc()
 
@@ -1328,6 +1336,7 @@ async def query_distributed_rag(req: DistributedQueryRequest):
         llm_resp: RAGResponse = await asyncio.to_thread(llm_generator.generate_answer, req.query, merged_results)
 
     RAG_QUERY_LATENCY.observe(time.perf_counter() - start_time)
+    coordinator.stats.record_query((time.perf_counter() - start_time) * 1000.0, telemetry=telemetry)
 
     response_dict = {
         "query": req.query,
@@ -1362,6 +1371,7 @@ async def query_stream(req: DistributedQueryRequest):
             cached_res = await asyncio.to_thread(coordinator.cache.get, req.query, req.top_k, req.cache_mode)
             if cached_res:
                 RAG_CACHE_HITS.labels(status="hit").inc()
+                coordinator.stats.record_query((time.perf_counter() - start_time) * 1000.0, cached=True)
                 yield sse("retrieval", {"sources": cached_res["sources"], "telemetry": cached_res["telemetry"], "cached": True})
                 yield sse("token", {"text": cached_res["answer"]})
                 yield sse("done", {"provider_used": cached_res["provider_used"], "model_name": cached_res.get("model_name", ""),
@@ -1410,6 +1420,7 @@ async def query_stream(req: DistributedQueryRequest):
 
             latency = time.perf_counter() - start_time
             RAG_QUERY_LATENCY.observe(latency)
+            coordinator.stats.record_query(latency * 1000.0, telemetry=telemetry)
             citations = extract_citations("".join(parts), merged_results)
             yield sse("done", {"provider_used": done.provider_used if done else "", "model_name": done.model_name if done else "",
                                "citations": citations, "latency_ms": round(latency * 1000.0, 2), "cached": False})
@@ -1421,6 +1432,7 @@ async def query_stream(req: DistributedQueryRequest):
                 }, req.cache_mode)
         except Exception as e:
             logger.error(f"Streaming query failed: {e}")
+            coordinator.stats.record_error()
             yield sse("error", {"message": str(e)})
 
     return StreamingResponse(stream(), media_type="text/event-stream",
@@ -1457,6 +1469,16 @@ async def stream_token(request: Request):
     return {"token": token, "expires_at": expires}
 
 
+@app.get("/api/v1/stats")
+async def get_stats():
+    """Rolling query statistics for the dashboard: 10 s buckets over the last 10 minutes (this coordinator only).
+
+    Each bucket: queries, errors, cache_hits, degraded, ingests, p50_ms / p95_ms (null when empty), shard_ms
+    (average search latency per shard). `totals` covers the whole window. Also streamed as `stats` on /cluster/events.
+    """
+    return coordinator.stats.snapshot()
+
+
 @app.get("/api/v1/cluster/status")
 async def get_cluster_status():
     """Returns cluster nodes, health, ring key distribution %, vector counts and the last repair pass."""
@@ -1476,6 +1498,7 @@ async def cluster_events(request: Request):
     async def stream():
         try:
             yield sse("cluster_status", coordinator.status_snapshot())
+            yield sse("stats", coordinator.stats.snapshot())
             for event in list(coordinator.events.history):
                 yield sse(event.type, {**event.data, "timestamp": event.timestamp}, event.id)
             while not await request.is_disconnected():
@@ -1529,8 +1552,24 @@ async def inject_fault(shard_id: str, req: FaultInjectionRequest):
 
 # Serve the built UI (frontend/dist) at / when it exists. Mounted last so every API route above takes precedence.
 UI_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"))
+
+
+class SPAStaticFiles(StaticFiles):
+    """Static files with a single-page-app fallback: an unknown path without a file extension (a client-side
+    route such as /app/ask) gets index.html, so deep links and reloads work. API paths and missing assets still 404."""
+
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as e:
+            last = path.rsplit("/", 1)[-1]
+            if e.status_code != 404 or path.startswith("api/") or "." in last:
+                raise
+            return await super().get_response("index.html", scope)
+
+
 if os.path.isdir(UI_DIST):
-    app.mount("/", StaticFiles(directory=UI_DIST, html=True), name="ui")
+    app.mount("/", SPAStaticFiles(directory=UI_DIST, html=True), name="ui")
 else:
     logger.info(f"UI build not found at {UI_DIST}; run `npm run build` in frontend/ to serve it from the coordinator.")
 

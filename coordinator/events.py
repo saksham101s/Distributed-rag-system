@@ -11,7 +11,9 @@ from pydantic import BaseModel
 logger = logging.getLogger("ClusterEvents")
 
 # Every coordinator detects these itself from its own heartbeats, so they aren't shared (that would duplicate them)
-LOCAL_ONLY_EVENTS = frozenset({"cluster_status", "node_down", "node_up"})
+LOCAL_ONLY_EVENTS = frozenset({"cluster_status", "stats", "node_down", "node_up"})
+# Periodic snapshots: sent to live subscribers only, never kept in history or passed to listeners
+PERIODIC_EVENTS = frozenset({"cluster_status", "stats"})
 
 
 class ClusterEvent(BaseModel):
@@ -69,7 +71,7 @@ class EventBus:
     def publish(self, event_type: str, data: Dict[str, Any], timestamp: Optional[float] = None,
                 remote: bool = False, broadcast: bool = True) -> ClusterEvent:
         event = ClusterEvent(id=next(self._ids), type=event_type, timestamp=timestamp or time.time(), data=data)
-        if event_type != "cluster_status":
+        if event_type not in PERIODIC_EVENTS:
             for listener in self.listeners:
                 listener(event_type)
             self.history.append(event)
