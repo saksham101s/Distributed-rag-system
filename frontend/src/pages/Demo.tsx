@@ -223,14 +223,14 @@ export function DemoPage() {
     if (!autoplay) return;
     let cancelled = false;
     (async () => {
-      for (const step of STEPS) {
+      for (const [i, step] of STEPS.entries()) {
         if (cancelled) return;
         if (step.id === "cleanup") break;
         if (recordsRef.current[step.id]?.state === "done") continue;
         if (step.needsChaos && !statusRef.current?.chaos_enabled) break;
         const ok = await run(step.id);
         if (!ok || cancelled) return;
-        await sleep(1600);
+        if (STEPS[i + 1]?.id !== "cleanup") await sleep(1600); // no pause when autoplay stops next anyway
       }
       if (!cancelled) setAutoplay(false);
     })();

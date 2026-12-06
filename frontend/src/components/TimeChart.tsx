@@ -83,7 +83,8 @@ export function TimeChart({
               dash: s.dashed ? [4, 4] : undefined,
               fill: s.fill ? `${color}1f` : undefined,
               spanGaps: false,
-              points: { show: false },
+              // A line needs two points: show dots while a series has only a few values (e.g. one busy bucket)
+              points: { show: s.values.filter((v) => v != null).length <= 2, size: 6 },
               value: (_u: uPlot, v: number | null) => (v == null ? "–" : format(v)),
             };
           }),

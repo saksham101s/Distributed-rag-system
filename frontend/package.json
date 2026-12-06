@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc -b && tsc -p tsconfig.e2e.json",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "media": "playwright test -c playwright.media.config.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.2",

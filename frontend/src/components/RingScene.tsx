@@ -54,8 +54,6 @@ export function RingScene({ size = 440 }: { size?: number }) {
           const [qx, qy] = polar(cx, cy, r, ownerPos[1]);
           return (
             <g className="scene-overlay">
-              <circle cx={cx} cy={cy} r={40} className="scene-core" />
-              <text x={cx} y={cy + 4} className="scene-core-label">coordinator</text>
 
               <path d={arcPath(cx, cy, r + 14, keyPos, ownerPos[1])} className={`scene-walk${phase >= 1 ? " on" : ""}`} pathLength={1} />
               <circle cx={px} cy={py} r={6} className={`scene-owner${phase >= 1 ? " on" : ""}${down ? " lost" : ""}`} />
@@ -65,6 +63,8 @@ export function RingScene({ size = 440 }: { size?: number }) {
               <line x1={cx} y1={cy} x2={px} y2={py} className={`scene-query failed${phase === 3 ? " on" : ""}`} pathLength={1} />
               <path d={arcPath(cx, cy, r - 16, ownerPos[0], ownerPos[1])} className={`scene-repair${phase === 4 ? " on" : ""}`} pathLength={1} />
 
+              <circle cx={cx} cy={cy} r={40} className="scene-core" />
+              <text x={cx} y={cy + 4} className="scene-core-label">coordinator</text>
               <circle cx={kx} cy={ky} r={5} className="scene-key" />
               <text x={lx} y={ly} className="scene-key-label" textAnchor={lx < cx ? "end" : "start"}>
                 {KEY}

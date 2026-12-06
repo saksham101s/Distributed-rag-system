@@ -84,7 +84,7 @@ export function OverviewPage() {
                 x={x}
                 format={(v) => formatMs(v)}
                 series={[
-                  { label: "Median", values: stats?.series.map((b) => b.p50_ms) ?? [], color: "--chart-1", fill: true },
+                  { label: "Median", values: stats?.series.map((b) => b.p50_ms) ?? [], color: "--chart-1" },
                   { label: "95th percentile", values: stats?.series.map((b) => b.p95_ms) ?? [], color: "--chart-2", dashed: true },
                 ]}
               />
