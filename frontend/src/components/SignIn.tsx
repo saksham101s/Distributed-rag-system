@@ -3,6 +3,7 @@ import { api, ApiError } from "../lib/api";
 import { getApiKey, setApiKey } from "../lib/auth";
 import { Icon } from "./Icon";
 import { ErrorBanner } from "./ui";
+import { BrandMark } from "../layout/Brand";
 
 /** Shown when the coordinator answers 401: asks for the API_KEY and checks it before letting the user in. */
 export function SignIn({ onSignedIn }: { onSignedIn: (key: string) => void }) {
@@ -33,11 +34,11 @@ export function SignIn({ onSignedIn }: { onSignedIn: (key: string) => void }) {
     <div className="signin">
       <form className="signin-card" onSubmit={onSubmit}>
         <div className="brand">
-          <img src="/favicon.svg" alt="" width={22} height={22} />
+          <BrandMark />
           <span>Distributed RAG</span>
         </div>
         <h1>Sign in</h1>
-        <p className="muted">
+        <p className="muted small">
           This coordinator requires an API key (its <code>API_KEY</code> setting). The key is kept in this browser only.
         </p>
         <label className="field">

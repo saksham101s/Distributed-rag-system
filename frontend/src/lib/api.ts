@@ -35,6 +35,8 @@ export interface ClusterStatus {
   total_nodes: number;
   healthy_nodes: number;
   replication_factor: number;
+  /** Virtual nodes per shard on the hash ring (VIRTUAL_NODES). */
+  virtual_nodes?: number;
   ring_distribution: Record<string, number>;
   nodes: NodeStatus[];
   last_repair: Partial<RepairSummary>;
@@ -117,6 +119,39 @@ export interface IngestResult {
   characters?: number | null;
 }
 
+export interface StatsBucket {
+  /** Bucket start, Unix seconds. */
+  t: number;
+  queries: number;
+  errors: number;
+  cache_hits: number;
+  degraded: number;
+  ingests: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  /** Average successful search latency per shard in this bucket. */
+  shard_ms: Record<string, number>;
+}
+
+export interface Stats {
+  bucket_seconds: number;
+  window_seconds: number;
+  series: StatsBucket[];
+  totals: {
+    queries: number;
+    errors: number;
+    cache_hits: number;
+    degraded: number;
+    ingests: number;
+    /** Queries per minute over the window. */
+    qpm: number;
+    cache_hit_rate: number | null;
+    p50_ms: number | null;
+    p95_ms: number | null;
+    shard_avg_ms: Record<string, number>;
+  };
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -159,6 +194,7 @@ export function eventsUrl(token: string): string {
 
 export const api = {
   status: () => request<ClusterStatus>("/api/v1/cluster/status"),
+  stats: () => request<Stats>("/api/v1/stats"),
   streamToken: () => request<{ token: string; expires_at: number | null }>("/api/v1/auth/stream-token", { method: "POST" }),
   repair: () => request<RepairSummary>("/api/v1/cluster/repair", { method: "POST" }),
   documents: () => request<{ total: number; documents: DocumentEntry[]; errors: string[] }>("/api/v1/documents?limit=1000"),

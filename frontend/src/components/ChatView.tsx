@@ -1,6 +1,9 @@
+import { AnimatePresence, motion } from "motion/react";
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
-import { RetrievalMode, streamQuery } from "../lib/api";
-import { Turn, loadTurns, saveTurns } from "../lib/chatHistory";
+import { Link } from "react-router";
+import { useChat } from "../context/ChatSession";
+import { RetrievalMode } from "../lib/api";
+import { loadPrefs, savePrefs } from "../lib/prefs";
 import { AnswerText, SourceCard, TelemetryStrip, citedSources } from "./AnswerParts";
 import { Icon } from "./Icon";
 import { ErrorBanner } from "./ui";
@@ -11,74 +14,35 @@ const SUGGESTIONS = [
   "How does scatter-gather merge results?",
 ];
 
-export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: boolean | null; onGoToDocuments: () => void }) {
-  const [turns, setTurns] = useState<Turn[]>(loadTurns);
+export function ChatView({ hasDocuments }: { hasDocuments: boolean | null }) {
+  const { turns, busy, ask: send, stop, clear } = useChat();
+  const prefs = loadPrefs();
   const [draft, setDraft] = useState("");
-  const [topK, setTopK] = useState(5);
-  const [mode, setMode] = useState<RetrievalMode>("hybrid");
+  const [topK, setTopK] = useState(prefs.topK);
+  const [mode, setMode] = useState<RetrievalMode>(prefs.mode);
   const [highlight, setHighlight] = useState<{ turn: number; source: number } | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const nextId = useRef(turns.reduce((m, t) => Math.max(m, t.id), 0) + 1);
   const endRef = useRef<HTMLDivElement>(null);
-  const busy = turns.some((t) => t.phase === "retrieving" || t.phase === "generating");
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
   }, [turns.length, turns[turns.length - 1]?.phase]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
-
-  // Save when a turn starts or finishes, not on every streamed token
-  useEffect(() => {
-    saveTurns(turns);
-  }, [turns.length, busy]);
-
-  function clearHistory() {
-    setTurns([]);
-    setHighlight(null);
-  }
-
-  const update = (id: number, patch: (t: Turn) => Partial<Turn>) =>
-    setTurns((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch(t) } : t)));
-
-  async function ask(query: string) {
-    const q = query.trim();
-    if (!q || busy) return;
-    const id = nextId.current++;
+  function ask(query: string) {
+    if (!query.trim() || busy) return;
     setDraft("");
-    setTurns((prev) => [
-      ...prev,
-      { id, query: q, answer: "", sources: [], telemetry: null, cached: false, phase: "retrieving", resets: 0 },
-    ]);
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    await streamQuery(
-      q,
-      topK,
-      {
-        onRetrieval: ({ sources, telemetry, cached }) => update(id, () => ({ sources, telemetry, cached, phase: "generating" })),
-        onToken: (text) => update(id, (t) => ({ answer: t.answer + text })),
-        onReset: () => update(id, (t) => ({ answer: "", resets: t.resets + 1 })),
-        onDone: ({ provider_used, latency_ms, cached }) =>
-          update(id, () => ({ provider: provider_used, totalMs: latency_ms, cached, phase: "done" })),
-        onError: (message) => update(id, () => ({ phase: "error", error: message })),
-      },
-      controller.signal,
-      { mode },
-    );
-    if (controller.signal.aborted) update(id, (t) => (t.phase === "done" ? {} : { phase: "stopped" }));
+    void send(query, topK, { mode });
   }
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();
-    void ask(draft);
+    ask(draft);
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      void ask(draft);
+      ask(draft);
     }
   }
 
@@ -94,114 +58,146 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
           <div className="chat-empty">
             <h2>Ask the cluster</h2>
             <p>
-              Your question is embedded once, searched on every healthy shard in parallel, and the merged top chunks are sent to the
-              LLM. Answers stream in as they're generated.
+              Your question is embedded once, searched on every live shard in parallel, and the merged top chunks go to the language
+              model. The answer streams in with numbered citations you can click.
             </p>
             {hasDocuments === false ? (
-              <p className="callout">
-                No documents yet.{" "}
-                <button type="button" className="link-button" onClick={onGoToDocuments}>
-                  Add some in Documents
-                </button>{" "}
-                or run <code>python scripts/seed_documents.py</code>.
+              <p className="note">
+                There are no documents to search yet. <Link to="/app/documents">Add documents</Link> or run{" "}
+                <code>python scripts/seed_documents.py</code>.
               </p>
             ) : (
-              <div className="suggestions">
+              <ul className="suggestions" aria-label="Example questions">
                 {SUGGESTIONS.map((s) => (
-                  <button key={s} type="button" className="chip" onClick={() => void ask(s)}>
-                    {s}
-                  </button>
+                  <li key={s}>
+                    <button type="button" className="suggestion" onClick={() => ask(s)}>
+                      <Icon name="chevron" size={14} />
+                      {s}
+                    </button>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
           </div>
         ) : (
           <>
-          <div className="chat-toolbar">
-            <span className="muted small">{turns.length === 1 ? "1 question" : `${turns.length} questions`}
-              <span className="col-secondary"> · saved in this browser</span>
-            </span>
-            <button type="button" className="link-button small" onClick={clearHistory} disabled={busy}>
-              Clear conversation
-            </button>
-          </div>
-          <ol className="turns">
-            {turns.map((t) => (
-              <li key={t.id} className="turn">
-                <div className="question">{t.query}</div>
-                <article className="answer" aria-busy={t.phase === "retrieving" || t.phase === "generating"}>
-                  {t.phase === "retrieving" && <p className="muted pulse">Searching shards…</p>}
-                  {t.resets > 0 && t.phase !== "error" && (
-                    <p className="muted small">The model stopped part-way, so the answer restarted with the fallback generator.</p>
-                  )}
-                  {t.answer && (
-                    <div aria-live={t.phase === "generating" ? "polite" : undefined}>
-                      <AnswerText text={t.answer} onCite={(n) => cite(t.id, n)} />
-                      {t.phase === "generating" && <span className="caret" aria-hidden />}
-                    </div>
-                  )}
-                  {t.phase === "stopped" && <p className="muted small">Stopped.</p>}
-                  {t.phase === "error" && <ErrorBanner message={t.error ?? "Query failed"} />}
+            <div className="chat-toolbar">
+              <span className="muted small">
+                {turns.length === 1 ? "1 question" : `${turns.length} questions`}, saved in this browser
+              </span>
+              <button
+                type="button"
+                className="button small quiet"
+                onClick={() => {
+                  clear();
+                  setHighlight(null);
+                }}
+                disabled={busy}
+              >
+                Clear conversation
+              </button>
+            </div>
+            <ol className="turns">
+              <AnimatePresence initial={false}>
+                {turns.map((t) => (
+                  <motion.li
+                    key={t.id}
+                    className="turn"
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.2 }}
+                  >
+                    <p className="question">{t.query}</p>
+                    <article className="answer" aria-busy={t.phase === "retrieving" || t.phase === "generating"}>
+                      {t.phase === "retrieving" && (
+                        <p className="progress-line">
+                          <span className="spinner" aria-hidden /> Searching shards
+                        </p>
+                      )}
+                      {t.resets > 0 && t.phase !== "error" && (
+                        <p className="muted small">The model stopped part-way, so the answer restarted with the fallback generator.</p>
+                      )}
+                      {t.answer && (
+                        <div aria-live={t.phase === "generating" ? "polite" : undefined}>
+                          <AnswerText text={t.answer} onCite={(n) => cite(t.id, n)} />
+                          {t.phase === "generating" && <span className="caret" aria-hidden />}
+                        </div>
+                      )}
+                      {t.phase === "stopped" && <p className="muted small">Stopped.</p>}
+                      {t.phase === "error" && <ErrorBanner message={t.error ?? "Query failed"} />}
 
-                  {t.telemetry && (
-                    <TelemetryStrip telemetry={t.telemetry} totalMs={t.totalMs} provider={t.provider} cached={t.cached} />
-                  )}
-                  {t.sources.length > 0 && (
-                    <div className="sources">
-                      <h3>Sources</h3>
-                      <ol className="source-list">
-                        {t.sources.map((s, i) => (
-                          <SourceCard
-                            key={s.chunk_id}
-                            cited={citedSources(t.answer).has(i + 1)}
-                            anchorId={`source-${t.id}-${i + 1}`}
-                            source={s}
-                            rank={i + 1}
-                            highlighted={highlight?.turn === t.id && highlight.source === i + 1}
-                          />
-                        ))}
-                      </ol>
-                    </div>
-                  )}
-                  {t.phase !== "retrieving" && t.telemetry && t.sources.length === 0 && (
-                    <p className="muted small">No chunks matched. The answer above has no retrieved context.</p>
-                  )}
-                </article>
-              </li>
-            ))}
-          </ol>
+                      {t.telemetry && <TelemetryStrip telemetry={t.telemetry} totalMs={t.totalMs} provider={t.provider} cached={t.cached} />}
+                      {t.sources.length > 0 && (
+                        <div className="sources">
+                          <h3>Sources</h3>
+                          <ol className="source-list">
+                            {t.sources.map((s, i) => (
+                              <SourceCard
+                                key={s.chunk_id}
+                                cited={citedSources(t.answer).has(i + 1)}
+                                anchorId={`source-${t.id}-${i + 1}`}
+                                source={s}
+                                rank={i + 1}
+                                highlighted={highlight?.turn === t.id && highlight.source === i + 1}
+                              />
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+                      {t.phase !== "retrieving" && t.telemetry && t.sources.length === 0 && (
+                        <p className="muted small">No chunks matched, so the answer above has no retrieved context.</p>
+                      )}
+                    </article>
+                  </motion.li>
+                ))}
+              </AnimatePresence>
+            </ol>
           </>
         )}
         <div ref={endRef} />
       </div>
 
-      <form className="composer" onSubmit={onSubmit}>
+      <form className="composer" onSubmit={onSubmit} onClick={(e) => e.target === e.currentTarget && inputRef.current?.focus()}>
         <label htmlFor="question" className="visually-hidden">
           Question
         </label>
         <textarea
+          ref={inputRef}
           id="question"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="Ask a question about your documents…"
+          placeholder="Ask a question about your documents"
           rows={2}
         />
         <div className="composer-actions">
-          <label className="inline-field">
-            <span>Search</span>
-            <select
-              value={mode}
-              onChange={(e) => setMode(e.target.value as RetrievalMode)}
-              title="Hybrid = vector + BM25 keyword search fused by rank; Vector = embeddings only"
-            >
-              <option value="hybrid">Hybrid</option>
-              <option value="vector">Vector</option>
-            </select>
-          </label>
+          <div className="segmented" role="radiogroup" aria-label="Search mode">
+            {(["hybrid", "vector"] as RetrievalMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="radio"
+                aria-checked={mode === m}
+                title={m === "hybrid" ? "Vector + BM25 keyword search, fused by rank" : "Embeddings only"}
+                onClick={() => {
+                  setMode(m);
+                  savePrefs({ mode: m });
+                }}
+              >
+                {m === "hybrid" ? "Hybrid" : "Vector"}
+              </button>
+            ))}
+          </div>
           <label className="inline-field">
             <span>Top-k</span>
-            <select value={topK} onChange={(e) => setTopK(Number(e.target.value))}>
+            <select
+              value={topK}
+              onChange={(e) => {
+                setTopK(Number(e.target.value));
+                savePrefs({ topK: Number(e.target.value) });
+              }}
+            >
               {[3, 5, 8, 10, 20].map((k) => (
                 <option key={k} value={k}>
                   {k}
@@ -209,8 +205,9 @@ export function ChatView({ hasDocuments, onGoToDocuments }: { hasDocuments: bool
               ))}
             </select>
           </label>
+          <span className="composer-hint muted small">Enter to send, Shift+Enter for a new line</span>
           {busy ? (
-            <button type="button" className="button secondary" onClick={() => abortRef.current?.abort()}>
+            <button type="button" className="button" onClick={stop}>
               <Icon name="stop" /> Stop
             </button>
           ) : (

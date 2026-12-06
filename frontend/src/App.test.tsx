@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { App } from "./App";
 import { FakeEventSource, jsonResponse, mockFetch } from "./test/helpers";
 
@@ -25,9 +26,16 @@ function authorized(init: RequestInit) {
   return (init.headers as Record<string, string> | undefined)?.authorization === "Bearer good-key";
 }
 
+function renderAt(route: string) {
+  return render(
+    <MemoryRouter initialEntries={[route]}>
+      <App />
+    </MemoryRouter>,
+  );
+}
+
 beforeEach(() => {
   localStorage.clear();
-  window.location.hash = "";
   FakeEventSource.instances = [];
   vi.stubGlobal("EventSource", FakeEventSource);
   Element.prototype.scrollIntoView = vi.fn();
@@ -44,7 +52,7 @@ describe("App", () => {
       "/documents": (_u, init) => (authorized(init) ? jsonResponse({ total: 0, documents: [], errors: [] }) : jsonResponse({}, 401)),
       "/auth/stream-token": (_u, init) => (authorized(init) ? jsonResponse({ token: "tok-good", expires_at: 0 }) : jsonResponse({}, 401)),
     });
-    render(<App />);
+    renderAt("/app/overview");
     const input = await screen.findByLabelText("API key");
 
     fireEvent.change(input, { target: { value: "bad-key" } });
@@ -65,19 +73,33 @@ describe("App", () => {
     expect(localStorage.getItem("rag.apiKey")).toBeNull();
   });
 
-  it("opens and closes the shard panel", async () => {
+  it("navigates between workspaces from the sidebar", async () => {
     mockFetch({ "/documents": () => jsonResponse({ total: 2, documents: [], errors: [] }) });
-    render(<App />);
+    renderAt("/app/overview");
     FakeEventSource.instances[0].emit("cluster_status", status);
 
-    const toggle = screen.getByRole("button", { name: "Shard panel" });
-    const panel = document.getElementById("side-panel")!;
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(panel.className).toContain("open");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(panel.className).not.toContain("open");
-    await waitFor(() => expect(screen.getByText("2")).toBeTruthy()); // document count badge
+    const nav = screen.getByRole("navigation", { name: "Workspaces" });
+    const labels = Array.from(nav.querySelectorAll(".nav-group a.nav-item")).map((a) => a.textContent?.replace(/\d+$/, "").trim());
+    expect(labels.slice(0, 8)).toEqual(["Overview", "Documents", "Ask", "Cluster", "Guided demo", "Architecture", "Activity", "Settings"]);
+    await waitFor(() => expect(within(nav).getByRole("link", { name: /Documents\s*2/ })).toBeTruthy()); // document count
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Overview" })).toBeTruthy();
+    fireEvent.click(within(nav).getByRole("link", { name: "Cluster" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Cluster" })).toBeTruthy();
+    expect(within(nav).getByRole("link", { name: "Cluster" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("shows the welcome page at / with links into the console and the demo", () => {
+    mockFetch({ "/documents": () => jsonResponse({ total: 0, documents: [], errors: [] }) });
+    renderAt("/");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toMatch(/keeps answering when a shard dies/);
+    expect(screen.getAllByRole("link", { name: /Run the guided demo/ })[0].getAttribute("href")).toBe("/app/demo");
+    expect(screen.getAllByRole("link", { name: "Open the console" })[0].getAttribute("href")).toBe("/app/overview");
+  });
+
+  it("sends old #/ask links to the Ask page", async () => {
+    mockFetch({ "/documents": () => jsonResponse({ total: 1, documents: [], errors: [] }) });
+    renderAt("/#/ask");
+    expect(await screen.findByLabelText("Question")).toBeTruthy();
   });
 });

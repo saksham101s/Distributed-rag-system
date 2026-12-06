@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { ReactElement } from "react";
+import { MemoryRouter } from "react-router";
 import { ClusterView } from "./ClusterView";
 import { TelemetryStrip } from "./AnswerParts";
 import { jsonResponse, mockFetch, telemetry } from "../test/helpers";
 import type { ClusterStatus, Telemetry } from "../lib/api";
+
+const render = (ui: ReactElement) => rtlRender(<MemoryRouter>{ui}</MemoryRouter>);
 
 afterEach(() => {
   cleanup();
@@ -40,7 +44,7 @@ describe("ClusterView membership controls", () => {
   it("shows leader, repair scope and draining state", () => {
     render(<ClusterView status={status} events={[]} />);
     expect(screen.getByText("coord-a")).toBeTruthy();
-    expect(screen.getByText(/repair leader · state in redis/)).toBeTruthy();
+    expect(screen.getByText(/repair leader, state in redis/)).toBeTruthy();
     expect(screen.getByText(/incremental: 3 changed buckets/)).toBeTruthy();
     expect(screen.getAllByText("Draining").length).toBeGreaterThan(0);
   });
