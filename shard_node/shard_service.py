@@ -342,8 +342,12 @@ async def _snapshot_loop(servicer: VectorStoreServicer, interval: float):
             logger.error(f"[{servicer.shard_id}] Snapshot failed: {e}")
 
 
-async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DIR):
+async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DIR,
+                stop: Optional[asyncio.Event] = None):
     """Starts the gRPC AsyncIO server for the shard node; on SIGINT/SIGTERM drains RPCs and writes a final snapshot.
+
+    Pass `stop` to run several shards in one process (shard_node/multi_shard.py): the caller then owns signal
+    handling and sets the event to shut every shard down.
 
     With CHAOS_ENABLED (and CHAOS_CONTROL_PORT_OFFSET > 0) a second listener on port + offset serves the same RPCs,
     so the "down" fault can stop the main listener for real and SetFault("none") can still bring it back."""
@@ -383,13 +387,14 @@ async def serve(shard_id: str, port: int, snapshot_dir: str = config.SNAPSHOT_DI
 
         servicer.listener_control = set_listening
 
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):
-            pass  # e.g. Windows: fall back to Ctrl+C raising KeyboardInterrupt
+    if stop is None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):
+                pass  # e.g. Windows: fall back to Ctrl+C raising KeyboardInterrupt
     snapshot_task = None
     if snapshot_path and config.SNAPSHOT_INTERVAL_SECONDS > 0:
         snapshot_task = asyncio.create_task(_snapshot_loop(servicer, config.SNAPSHOT_INTERVAL_SECONDS))
