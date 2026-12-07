@@ -1,0 +1,10 @@
+# Render Blueprint: the live demo (free tier, 512 MB). Everything runs in one container, see deploy/render/.
+services:
+  - type: web
+    name: distributed-rag
+    runtime: docker
+    plan: free
+    dockerfilePath: ./deploy/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
