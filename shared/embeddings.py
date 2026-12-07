@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 import threading
 from collections import OrderedDict
 from typing import List
@@ -17,12 +18,15 @@ class _OnnxModel:
     def __init__(self, model_name: str, threads: int = 0):
         from fastembed import TextEmbedding
         name = model_name if "/" in model_name else f"sentence-transformers/{model_name}"
-        self._model = TextEmbedding(model_name=name, threads=threads or None)
+        # The demo image bakes the model into FASTEMBED_CACHE_PATH; pass it explicitly so a cold start never re-downloads
+        self._model = TextEmbedding(model_name=name, threads=threads or None,
+                                    cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
 
     def encode(self, texts: List[str], **_: object) -> np.ndarray:
         vecs = np.asarray(list(self._model.embed(texts)), dtype=np.float32)
+        vecs = np.where(np.isfinite(vecs), vecs, 0.0)  # never let a NaN/inf row reach FAISS
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        return vecs / np.where(norms == 0, 1.0, norms)
+        return (vecs / np.where(norms == 0, 1.0, norms)).astype(np.float32, copy=False)
 
 
 class EmbeddingsEngine:
