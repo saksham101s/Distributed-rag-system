@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../.."
 PORT="${PORT:-10000}"
 redis-server --port 6379 --save "" --appendonly no --dir /tmp --maxmemory 32mb --daemonize yes
 python shard_node/multi_shard.py shard_0=50051 shard_1=50052 shard_2=50053 &
+SHARDS=$!
 python coordinator/coordinator_service.py --port "$PORT" &
 COORD=$!
 api="http://127.0.0.1:$PORT/api/v1"
@@ -29,5 +30,10 @@ fi
     done
     curl -fs -X POST "$api/cluster/repair" >/dev/null || true
   done ) &
+HEAL=$!
 
-wait "$COORD"
+# If either process dies, stop the other (shards get SIGTERM and shut down cleanly) and exit so the host restarts us
+wait -n "$COORD" "$SHARDS"
+kill -TERM "$COORD" "$SHARDS" "$HEAL" 2>/dev/null
+wait "$COORD" "$SHARDS" 2>/dev/null
+exit 1
