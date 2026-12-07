@@ -259,7 +259,7 @@ under the lock, write the file outside it, then `purge_rotated`. SIGINT/SIGTERM:
 Env vars (`shared/config.py`):
 `SHARD_NODES` (`shard_0=localhost:50051,shard_1=localhost:50052,shard_2=localhost:50053`), `REPLICATION_FACTOR` (2),
 `VIRTUAL_NODES` (100), `SHARD_TIMEOUT_SECONDS` (1.5), `HEARTBEAT_INTERVAL_SECONDS` (2), `REPAIR_INTERVAL_SECONDS` (30),
-`EMBEDDING_MODEL_NAME` (all-MiniLM-L6-v2), `EMBEDDING_BACKEND` (`sentence-transformers` | `onnx`), `EMBEDDING_THREADS` (0 = default; onnx only), `EMBEDDING_DIM` (384), `DEFAULT_CHUNK_SIZE` (500), `DEFAULT_CHUNK_OVERLAP` (50),
+`EMBEDDING_MODEL_NAME` (all-MiniLM-L6-v2), `EMBEDDING_BACKEND` (`sentence-transformers` | `onnx`), `EMBEDDING_THREADS` (0 = default; onnx only), `EMBEDDING_BATCH_SIZE` (16; onnx only — fastembed's default 256 overflowed 512 MB on a 107-chunk document), `EMBEDDING_DIM` (384), `DEFAULT_CHUNK_SIZE` (500), `DEFAULT_CHUNK_OVERLAP` (50),
 `DEFAULT_TOP_K` (5), `SCORE_THRESHOLD` (0.0), `LLM_PROVIDER` (mock|gemini|claude), `GEMINI_API_KEY`, `GEMINI_MODEL` (gemini-2.5-flash),
 `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` (claude-opus-5-5), `CLAUDE_EFFORT` (medium), `REDIS_HOST`, `REDIS_PORT`, `REDIS_ENABLED` (true; false = memory state on purpose, no reconnects, not shown as degraded), `CACHE_TTL_SECONDS` (300),
 `TRACING_EXPORTER` (none|console), `MAX_UPLOAD_MB` (10), `CHAOS_ENABLED` (false; coordinator and shards), `API_KEY` (empty = no auth),
