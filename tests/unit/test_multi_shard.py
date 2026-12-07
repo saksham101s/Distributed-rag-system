@@ -31,12 +31,14 @@ async def test_two_shards_in_one_process_answer_and_stop_together():
         for sid, port in ports.items():
             async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as ch:
                 stub = vector_service_pb2_grpc.VectorStoreServiceStub(ch)
+                resp = None
                 for _ in range(50):
                     try:
                         resp = await stub.HealthCheck(vector_service_pb2.HealthCheckRequest(client_id="t"), timeout=1)
                         break
                     except grpc.aio.AioRpcError:
                         await asyncio.sleep(0.05)
+                assert resp is not None, f"{sid} never answered HealthCheck"
                 assert resp.shard_id == sid and resp.healthy
     finally:
         stop.set()

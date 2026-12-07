@@ -13,12 +13,15 @@ def fake_fastembed(monkeypatch):
     created = []
 
     class TextEmbedding:
-        def __init__(self, model_name, threads=None):
+        def __init__(self, model_name, threads=None, cache_dir=None):
             created.append((model_name, threads))
 
         def embed(self, texts):
             for t in texts:
-                yield np.full(4, float(len(t)), dtype=np.float32)  # deliberately not unit length
+                if t == "bad":
+                    yield np.array([np.nan, 1.0, 0.0, 0.0], dtype=np.float32)
+                else:
+                    yield np.full(4, float(len(t)), dtype=np.float32)  # deliberately not unit length
 
     monkeypatch.setitem(sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=TextEmbedding))
     return created
@@ -32,6 +35,11 @@ def test_onnx_backend_embeds_normalized_vectors(fake_fastembed):
     assert np.allclose(np.linalg.norm(vecs, axis=1), 1.0)
     engine.embed_text("ab")
     assert len(fake_fastembed) == 1  # model loaded once, repeated text served from the cache
+
+
+def test_onnx_backend_never_returns_nan(fake_fastembed):
+    vec = EmbeddingsEngine(dim=4, backend="onnx").embed_text("bad")
+    assert np.isfinite(vec).all() and np.isclose(np.linalg.norm(vec), 1.0)
 
 
 def test_cache_keys_differ_per_backend():
