@@ -19,7 +19,7 @@ RUN pip install -r deploy/render/requirements.txt
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding('sentence-transformers/all-MiniLM-L6-v2', cache_dir='/opt/fastembed')"
 COPY . .
 COPY --from=ui /ui/dist frontend/dist
-ENV EMBEDDING_BACKEND=onnx EMBEDDING_THREADS=1 FAISS_THREADS=1 LLM_PROVIDER=mock CHAOS_ENABLED=true \
+ENV EMBEDDING_BACKEND=onnx EMBEDDING_THREADS=1 EMBEDDING_BATCH_SIZE=16 FAISS_THREADS=1 MALLOC_ARENA_MAX=2 LLM_PROVIDER=mock CHAOS_ENABLED=true \
     RATE_LIMIT_PER_MINUTE=120 MAX_REQUEST_MB=2 EMBED_CACHE_SIZE=2000 \
     SHARD_NODES=shard_0=127.0.0.1:50051,shard_1=127.0.0.1:50052,shard_2=127.0.0.1:50053 \
     REDIS_HOST=127.0.0.1 REDIS_PORT=6379 PORT=10000
