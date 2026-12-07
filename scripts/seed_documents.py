@@ -1,6 +1,9 @@
+import argparse
+import os
+
 import requests
 
-COORDINATOR_URL = "http://localhost:8000/api/v1/documents/ingest"
+COORDINATOR_URL = os.getenv("COORDINATOR_URL", "http://localhost:8000/api/v1/documents/ingest")
 
 SAMPLE_DOCUMENTS = [
     {
@@ -25,11 +28,11 @@ SAMPLE_DOCUMENTS = [
     }
 ]
 
-def seed():
+def seed(url: str = COORDINATOR_URL):
     print("🌱 Seeding sample documents into Distributed RAG cluster...")
     for doc in SAMPLE_DOCUMENTS:
         try:
-            res = requests.post(COORDINATOR_URL, json=doc)
+            res = requests.post(url, json=doc)
             if res.status_code == 200:
                 data = res.json()
                 print(f"✅ Ingested '{doc['doc_id']}' -> Target Shards: {data['target_shards']}")
@@ -39,4 +42,6 @@ def seed():
             print(f"❌ Error connecting to coordinator: {e}")
 
 if __name__ == "__main__":
-    seed()
+    parser = argparse.ArgumentParser(description="Ingest a few sample documents")
+    parser.add_argument("--url", default=COORDINATOR_URL, help="ingest endpoint (default: %(default)s)")
+    seed(parser.parse_args().url)
