@@ -1,0 +1,10 @@
+# Lightweight runtime for the 512 MB demo: no PyTorch, no LLM SDKs (mock LLM), ONNX embeddings via fastembed.
+-r ../../requirements-shard.txt
+fastapi>=0.110.0
+uvicorn>=0.28.0
+python-multipart>=0.0.9
+pypdf>=4.0.0
+redis>=5.0.0
+opentelemetry-instrumentation-fastapi>=0.44b0
+fastembed>=0.5.0
+requests>=2.31.0
