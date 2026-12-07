@@ -11,8 +11,23 @@ from shared.config import config
 logger = logging.getLogger("EmbeddingsEngine")
 
 
+class _OnnxModel:
+    """fastembed/onnxruntime stand-in with the slice of the SentenceTransformer API the engine uses."""
+
+    def __init__(self, model_name: str, threads: int = 0):
+        from fastembed import TextEmbedding
+        name = model_name if "/" in model_name else f"sentence-transformers/{model_name}"
+        self._model = TextEmbedding(model_name=name, threads=threads or None)
+
+    def encode(self, texts: List[str], **_: object) -> np.ndarray:
+        vecs = np.asarray(list(self._model.embed(texts)), dtype=np.float32)
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        return vecs / np.where(norms == 0, 1.0, norms)
+
+
 class EmbeddingsEngine:
-    """Wraps a local SentenceTransformers embedding model (default all-MiniLM-L6-v2).
+    """Wraps a local embedding model (default all-MiniLM-L6-v2), via SentenceTransformers or, with
+    EMBEDDING_BACKEND=onnx, via fastembed/onnxruntime (same weights, no PyTorch).
 
     - Model calls are serialized: the model already uses every core, and concurrent calls (parallel ingests)
       oversubscribe them (measured: 78 → 53 chunks/s with 4 at once on an 12-thread CPU).
@@ -21,8 +36,11 @@ class EmbeddingsEngine:
     """
 
     def __init__(self, model_name: str = config.EMBEDDING_MODEL_NAME, dim: int = config.EMBEDDING_DIM,
-                 cache_size: int = config.EMBED_CACHE_SIZE):
+                 cache_size: int = config.EMBED_CACHE_SIZE, backend: str = config.EMBEDDING_BACKEND):
+        if backend not in ("sentence-transformers", "onnx"):
+            raise ValueError(f"Unknown EMBEDDING_BACKEND '{backend}' (use sentence-transformers or onnx)")
         self.model_name = model_name
+        self.backend = backend
         self.dim = dim
         self._model = None
         self._load_lock = threading.Lock()
@@ -35,17 +53,20 @@ class EmbeddingsEngine:
 
     @property
     def model(self):
-        """Lazy, thread-safe loader for the SentenceTransformer model."""
+        """Lazy, thread-safe loader for the embedding model."""
         if self._model is None:
             with self._load_lock:
                 if self._model is None:
-                    from sentence_transformers import SentenceTransformer
-                    logger.info(f"Loading local embedding model: {self.model_name}")
-                    self._model = SentenceTransformer(self.model_name)
+                    logger.info(f"Loading local embedding model: {self.model_name} ({self.backend})")
+                    if self.backend == "onnx":
+                        self._model = _OnnxModel(self.model_name, config.EMBEDDING_THREADS)
+                    else:
+                        from sentence_transformers import SentenceTransformer
+                        self._model = SentenceTransformer(self.model_name)
         return self._model
 
     def _key(self, text: str) -> bytes:
-        return hashlib.blake2b(f"{self.model_name}\x00{text}".encode("utf-8"), digest_size=16).digest()
+        return hashlib.blake2b(f"{self.backend}\x00{self.model_name}\x00{text}".encode("utf-8"), digest_size=16).digest()
 
     def _encode(self, texts: List[str]) -> np.ndarray:
         with self._encode_lock:
