@@ -11,7 +11,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12-1A1D23)
 ![gRPC](https://img.shields.io/badge/gRPC-asyncio-1A1D23)
 
-[How a query works](#how-a-query-works) · [Does it work?](#does-it-work) · [Screenshots](#screenshots) · [Running it yourself](#running-it-yourself) · [Architecture doc](./docs/ARCHITECTURE.md)
+[**Live site**](https://distributed-rag.onrender.com) · [**Try the demo**](https://distributed-rag.onrender.com/app/demo) (no sign-in; wakes in ~1 min if idle) · [How a query works](#how-a-query-works) · [Does it work?](#does-it-work) · [Self-hosting](#running-it-yourself)
 
 <img src="./docs/images/failover.gif" width="720" alt="The Cluster view: shard_1 is taken down and leaves the hash ring, repair copies its documents to the surviving shards, then shard_1 recovers, rejoins the ring and repair trims the extra copies" />
 
@@ -207,6 +207,10 @@ docker compose up --build              # UI on :8000, Grafana :3000, Jaeger :166
 docker compose --profile ha up --build # + a second coordinator behind nginx on :8080
 python scripts/seed_documents.py       # a few sample documents
 ```
+
+The [live demo](https://distributed-rag.onrender.com) is the whole cluster in one 512 MB container on Render's free
+tier: the three shards share one process (`shard_node/multi_shard.py`) and embeddings run on ONNX instead of PyTorch
+(`EMBEDDING_BACKEND=onnx`, same MiniLM model). See [`deploy/render/`](./deploy/render) and [`render.yaml`](./render.yaml).
 
 Or without Docker:
 
