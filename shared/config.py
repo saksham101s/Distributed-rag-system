@@ -14,6 +14,9 @@ class SystemConfig(BaseModel):
     EMBEDDING_BACKEND: str = os.getenv("EMBEDDING_BACKEND", "sentence-transformers").lower()
     # Threads for the onnx backend (0 = onnxruntime's default)
     EMBEDDING_THREADS: int = int(os.getenv("EMBEDDING_THREADS", "0"))
+    # Texts per model call for the onnx backend. fastembed's default (256) makes attention buffers of several hundred
+    # MB for a long document, which alone overflows a 512 MB host; 16 keeps the peak small at little speed cost.
+    EMBEDDING_BATCH_SIZE: int = int(os.getenv("EMBEDDING_BATCH_SIZE", "16"))
     # Shard index: "flat" (exact) or "hnsw" (approximate graph index; deletes are soft until compaction)
     INDEX_TYPE: str = os.getenv("INDEX_TYPE", "flat")
     HNSW_M: int = int(os.getenv("HNSW_M", "32"))

@@ -15,15 +15,16 @@ logger = logging.getLogger("EmbeddingsEngine")
 class _OnnxModel:
     """fastembed/onnxruntime stand-in with the slice of the SentenceTransformer API the engine uses."""
 
-    def __init__(self, model_name: str, threads: int = 0):
+    def __init__(self, model_name: str, threads: int = 0, batch_size: int = 16):
         from fastembed import TextEmbedding
         name = model_name if "/" in model_name else f"sentence-transformers/{model_name}"
         # The demo image bakes the model into FASTEMBED_CACHE_PATH; pass it explicitly so a cold start never re-downloads
         self._model = TextEmbedding(model_name=name, threads=threads or None,
                                     cache_dir=os.getenv("FASTEMBED_CACHE_PATH") or None)
+        self._batch_size = max(1, batch_size)
 
     def encode(self, texts: List[str], **_: object) -> np.ndarray:
-        vecs = np.asarray(list(self._model.embed(texts)), dtype=np.float32)
+        vecs = np.asarray(list(self._model.embed(texts, batch_size=self._batch_size)), dtype=np.float32)
         vecs = np.where(np.isfinite(vecs), vecs, 0.0)  # never let a NaN/inf row reach FAISS
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
         return (vecs / np.where(norms == 0, 1.0, norms)).astype(np.float32, copy=False)
@@ -63,7 +64,7 @@ class EmbeddingsEngine:
                 if self._model is None:
                     logger.info(f"Loading local embedding model: {self.model_name} ({self.backend})")
                     if self.backend == "onnx":
-                        self._model = _OnnxModel(self.model_name, config.EMBEDDING_THREADS)
+                        self._model = _OnnxModel(self.model_name, config.EMBEDDING_THREADS, config.EMBEDDING_BATCH_SIZE)
                     else:
                         from sentence_transformers import SentenceTransformer
                         self._model = SentenceTransformer(self.model_name)
